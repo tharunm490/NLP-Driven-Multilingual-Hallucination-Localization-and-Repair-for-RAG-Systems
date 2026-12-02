@@ -1,14 +1,14 @@
 """Evidence-grounded, iterative claim repair.
 
-The service reuses the existing Ask result, NLI verifier, and Hallucination
-Guard. It never reruns retrieval or answer generation, never changes the stored
-Ask result, and never accepts a correction until both existing verification
-systems support it independently.
+The service reuses the existing Ask result and retrieved evidence. Hallucination
+Guard alone controls repair selection and candidate acceptance; stored NLI
+results are retained only for informational comparison.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 import uuid
@@ -46,24 +46,19 @@ from app.schemas.repair import (
     RepairTimings,
     RepairVerification,
 )
-from app.schemas.verification import (
-    ClaimVerificationResult,
-    ClaimVerdict,
-    VerificationEvidenceInput,
-    VerificationResult,
-)
+from app.schemas.verification import ClaimVerificationResult, ClaimVerdict, VerificationResult
 from app.services.generator import ChatMessage, GenerationResult, Generator
 from app.services.hallucination_detector import HallucinationDetector
 from app.services.hallucination_policy import HallucinationVerdictPolicy
 from app.services.hallucination_service import HallucinationCheckService
 from app.services.rag_verification_service import (
     RagVerificationService,
-    verification_inputs,
 )
 from app.services.repair_prompt import (
     build_repair_messages,
     is_unchanged_or_near_identical,
     parse_repair_response,
+    validate_candidate_facts,
     validate_supporting_evidence,
 )
 from app.services.verification import VerificationEngine
@@ -208,48 +203,23 @@ class HallucinationRepairService:
     def _prepare(self, result: RagQueryResponse) -> _PreparedSource:
         deadline = time.monotonic() + self._settings.repair_deadline_seconds
         verified = result.model_copy(deep=True)
-        nli_details: VerificationResult | None = None
-        nli_error: str | None = None
-        try:
-            nli_result = self._rag_verification_service.verify(
-                verified, deadline=deadline
-            )
-            nli_details = (
-                nli_result.verification.details
-                if nli_result.verification is not None
-                else None
-            )
-            if nli_details is not None and nli_details.status == "error":
-                nli_error = nli_details.error or "Initial NLI verification failed."
-        except Exception as exc:  # noqa: BLE001 - repair keeps NLI independent
-            nli_error = str(exc)
-            logger.warning("Initial NLI verification failed for repair: %s", exc)
-        if (
-            nli_details is None
-            and verified.generation.used_llm
-            and verified.sources
-        ):
-            try:
-                nli_details = self._verification_engine.verify(
-                    verified.answer,
-                    verification_inputs(verified.sources),
-                    deadline=deadline,
-                )
-                if nli_details.status == "error":
-                    nli_error = (
-                        nli_details.error or "Initial NLI verification failed."
-                    )
-            except Exception as exc:  # noqa: BLE001 - keep failed NLI unverified
-                nli_error = str(exc)
-                logger.warning(
-                    "Initial NLI verification failed for repair: %s", exc
-                )
         try:
             check = self._hallucination_service.check(
                 verified, deadline=deadline
             )
         except HallucinationCheckError as exc:
             raise RepairError(str(exc)) from exc
+
+        nli_details = (
+            verified.verification.details
+            if verified.verification is not None
+            else None
+        )
+        nli_error = (
+            nli_details.error
+            if nli_details is not None and nli_details.status == "error"
+            else None
+        )
         overview = self._build_overview(check, nli_details)
         return _PreparedSource(
             verified_result=verified,
@@ -265,12 +235,6 @@ class HallucinationRepairService:
         nli_details: VerificationResult | None,
     ) -> RepairOverview:
         by_id, by_text = self._nli_index(nli_details)
-        classifications = []
-        for claim in check.claims:
-            nli_status, _ = self._original_nli(claim, by_id, by_text)
-            classifications.append(
-                self._overall_classification(nli_status, claim.verdict)
-            )
         disagreements = sum(
             1
             for claim in check.claims
@@ -279,24 +243,18 @@ class HallucinationRepairService:
                 self._original_nli(claim, by_id, by_text)[0],
             )
         )
-        supported_by_both = classifications.count("supported_by_both")
-        supported_by_nli_only = classifications.count("supported_by_nli")
-        supported_by_guard_only = classifications.count("supported_by_guard")
-        unsupported = classifications.count("unsupported")
-        conflicting_signals = classifications.count("conflicting_signals")
-        supported = (
-            supported_by_both + supported_by_nli_only + supported_by_guard_only
-        )
         summary = nli_details.summary if nli_details is not None else None
+        supported = sum(claim.verdict == "supported" for claim in check.claims)
+        selected_for_repair = sum(
+            claim.verdict == "potentially_hallucinated"
+            for claim in check.claims
+        )
         return RepairOverview(
             claims_total=check.summary.claims_total,
             supported=supported,
-            potentially_hallucinated=unsupported + conflicting_signals,
-            supported_by_both=supported_by_both,
-            supported_by_nli_only=supported_by_nli_only,
-            supported_by_guard_only=supported_by_guard_only,
-            unsupported=unsupported,
-            conflicting_signals=conflicting_signals,
+            selected_for_repair=selected_for_repair,
+            nli_supported=summary.supported if summary is not None else 0,
+            nli_contradicted=summary.contradicted if summary is not None else 0,
             neutral=summary.neutral if summary is not None else 0,
             nli_disagreements=disagreements,
             claims_unevaluable=(
@@ -313,26 +271,9 @@ class HallucinationRepairService:
         initial: RepairOverview,
         claims: Sequence[RepairClaimResult],
     ) -> RepairOverview:
-        statuses = [claim.final_overall_status for claim in claims]
-        supported_by_both = statuses.count("supported_by_both")
-        supported_by_nli_only = statuses.count("supported_by_nli")
-        supported_by_guard_only = statuses.count("supported_by_guard")
-        unsupported = statuses.count("unsupported")
-        conflicting_signals = statuses.count("conflicting_signals")
         return initial.model_copy(
             update={
                 "claims_total": len(claims),
-                "supported": (
-                    supported_by_both
-                    + supported_by_nli_only
-                    + supported_by_guard_only
-                ),
-                "potentially_hallucinated": unsupported + conflicting_signals,
-                "supported_by_both": supported_by_both,
-                "supported_by_nli_only": supported_by_nli_only,
-                "supported_by_guard_only": supported_by_guard_only,
-                "unsupported": unsupported,
-                "conflicting_signals": conflicting_signals,
                 "successfully_repaired": sum(
                     claim.requires_repair
                     and claim.status == "VERIFIED"
@@ -345,12 +286,9 @@ class HallucinationRepairService:
                 ),
                 "nli_disagreements": sum(
                     HallucinationRepairService._nli_disagrees(
-                        claim.attempts[-1].verification.guard_verdict,
-                        claim.attempts[-1].verification.nli_status,
+                        claim.original_verdict,
+                        claim.original_nli_status,
                     )
-                    if claim.attempts
-                    and claim.attempts[-1].verification is not None
-                    else claim.original_nli_disagrees
                     for claim in claims
                 ),
             }
@@ -389,10 +327,10 @@ class HallucinationRepairService:
                 claim, by_id, by_text
             )
             overall_status = self._overall_classification(
-                nli_status, claim.verdict
+                claim.verdict
             )
             context = self._claim_context(verified.answer, claim.claim_start)
-            if overall_status == "supported_by_both":
+            if claim.verdict == "supported":
                 claim_results.append(
                     self._supported_claim_result(
                         claim,
@@ -400,7 +338,6 @@ class HallucinationRepairService:
                         nli_confidence=nli_confidence,
                         overall_status=overall_status,
                         context=context,
-                        check_claim=claim,
                     )
                 )
                 continue
@@ -434,16 +371,21 @@ class HallucinationRepairService:
                 previous_attempt = (
                     claim.attempts[-1] if claim.attempts else None
                 )
+                previous_candidates = [
+                    attempt.repaired_claim
+                    for attempt in claim.attempts
+                    if attempt.repaired_claim
+                ]
                 messages = build_repair_messages(
                     question=question,
                     claim=claim.original_claim,
                     context=claim.original_context,
                     evidence=claim.selected_evidence,
-                    original_nli_status=claim.original_nli_status,
-                    original_nli_confidence=claim.original_nli_confidence,
                     original_guard_verdict=claim.original_verdict,
                     original_guard_support=claim.original_support_probability,
+                    repair_iteration_number=iteration_number,
                     previous_attempt=previous_attempt,
+                    previous_candidates=previous_candidates,
                 )
                 generation = self._generate_repair_response(messages)
                 claim.api_requests.append(
@@ -509,19 +451,32 @@ class HallucinationRepairService:
                     )
                     continue
 
-                attempt.decision = output.status
-                attempt.reason = output.reason or None
-                if output.status in {"REPAIRED", "QUALIFIED"}:
-                    attempt.repaired_claim = (output.repaired_claim or "").strip()
+                if output.status == "no_valid_candidate":
+                    attempt.decision = "INSUFFICIENT_EVIDENCE"
+                    attempt.reason = output.correction_summary or None
+                    attempt.status = "INSUFFICIENT_EVIDENCE"
+                    claim.status = "INSUFFICIENT_EVIDENCE"
+                    claim.final_decision = "INSUFFICIENT_EVIDENCE"
+                    attempt.duration_ms = round(
+                        (time.perf_counter() - started_attempt) * 1000, 3
+                    )
+                    continue
+
+                attempt.decision = "REPAIRED"
+                attempt.reason = output.correction_summary or None
+                attempt.changed_aspects = list(output.changed_aspects)
+                attempt.repaired_claim = (output.corrected_claim or "").strip()
                 try:
                     supporting = validate_supporting_evidence(
                         output, claim.selected_evidence
                     )
                 except RepairResponseError as exc:
-                    attempt.status = "REPAIR_ERROR"
+                    attempt.status = "RETRY_REQUIRED"
                     attempt.failure_stage = exc.stage
-                    attempt.error = str(exc)
-                    had_claim_error = True
+                    attempt.failure_reason = str(exc)
+                    attempt.decision = None
+                    claim.final_claim = None
+                    claim.final_decision = None
                     claim.status = (
                         "UNRESOLVED"
                         if iteration_number == attempts_limit
@@ -534,42 +489,72 @@ class HallucinationRepairService:
                     )
                     continue
                 attempt.supporting_evidence = supporting
-                if output.status in {"REMOVED", "INSUFFICIENT_EVIDENCE"}:
-                    attempt.status = output.status
-                    claim.status = output.status
-                    claim.final_decision = output.status
+                repaired = attempt.repaired_claim or ""
+                if is_unchanged_or_near_identical(
+                    claim.original_claim,
+                    repaired,
+                    previous_candidates=previous_candidates,
+                ):
+                    attempt.failure_reason = (
+                        "Candidate validation failed: the generated claim is "
+                        "unchanged or near-identical, superficial, or repeats "
+                        "a previous candidate. It was not sent to either "
+                        "verification model."
+                    )
+                    attempt.status = "RETRY_REQUIRED"
+                    claim.final_claim = None
+                    claim.final_decision = None
+                    claim.status = (
+                        "UNRESOLVED"
+                        if iteration_number == attempts_limit
+                        else "REPAIRING"
+                    )
+                    if iteration_number < attempts_limit:
+                        next_queue.append(claim)
                     attempt.duration_ms = round(
                         (time.perf_counter() - started_attempt) * 1000, 3
                     )
                     continue
-                repaired = attempt.repaired_claim or ""
+                try:
+                    validate_candidate_facts(
+                        repaired,
+                        claim.original_claim,
+                        claim.selected_evidence,
+                    )
+                except RepairResponseError as exc:
+                    attempt.failure_stage = exc.stage
+                    attempt.failure_reason = str(exc)
+                    attempt.status = "RETRY_REQUIRED"
+                    claim.final_claim = None
+                    claim.final_decision = None
+                    claim.status = (
+                        "UNRESOLVED"
+                        if iteration_number == attempts_limit
+                        else "REPAIRING"
+                    )
+                    if iteration_number < attempts_limit:
+                        next_queue.append(claim)
+                    attempt.duration_ms = round(
+                        (time.perf_counter() - started_attempt) * 1000, 3
+                    )
+                    continue
                 verification = self._verify_candidate(
                     repaired, claim.selected_evidence, deadline=deadline
                 )
                 attempt.verification = verification
                 claim.final_overall_status = verification.overall_status
-                unchanged_or_near_identical = is_unchanged_or_near_identical(
-                    claim.original_claim, repaired
-                )
-                if verification.both_supported:
+                if verification.accepted_by_guard:
                     attempt.status = "VERIFIED"
                     claim.status = "VERIFIED"
                     claim.final_claim = repaired
-                    claim.final_decision = output.status
+                    claim.final_decision = "REPAIRED"
                     claim.included_in_final = True
                     verified_ids.append(claim.claim_id)
                 else:
                     attempt.failure_reason = self._failure_reason(verification)
-                    if unchanged_or_near_identical:
-                        attempt.failure_reason += (
-                            " The generated correction was unchanged or "
-                            "near-identical to the original claim; the next "
-                            "attempt must correct the specific unsupported "
-                            "portion."
-                        )
                     attempt.status = "RETRY_REQUIRED"
-                    claim.final_claim = repaired
-                    claim.final_decision = output.status
+                    claim.final_claim = None
+                    claim.final_decision = None
                     claim.status = (
                         "UNRESOLVED"
                         if iteration_number == attempts_limit
@@ -749,7 +734,6 @@ class HallucinationRepairService:
         nli_confidence: float | None,
         overall_status: RepairOverallClaimStatus,
         context: str | None,
-        check_claim: HallucinationClaimResult,
     ) -> RepairClaimResult:
         return RepairClaimResult(
             claim_id=claim.claim_id,
@@ -765,7 +749,7 @@ class HallucinationRepairService:
             original_nli_status=nli_status,
             original_nli_confidence=nli_confidence,
             original_nli_disagrees=self._nli_disagrees(
-                check_claim.verdict, nli_status
+                claim.verdict, nli_status
             ),
             original_overall_status=overall_status,
             final_overall_status=overall_status,
@@ -827,6 +811,11 @@ class HallucinationRepairService:
         attempts: list[RepairAttempt] = []
         for attempt_number in range(1, attempts_limit + 1):
             previous = attempts[-1] if attempts else None
+            previous_candidates = [
+                attempt.repaired_claim
+                for attempt in attempts
+                if attempt.repaired_claim
+            ]
             attempts.append(
                 RepairAttempt(
                     attempt_number=attempt_number,
@@ -840,11 +829,11 @@ class HallucinationRepairService:
                 claim=claim.claim,
                 context=context,
                 evidence=selected_evidence,
-                original_nli_status=original_nli_status,
-                original_nli_confidence=original_nli_confidence,
                 original_guard_verdict=claim.verdict,
                 original_guard_support=claim.support_probability,
+                repair_iteration_number=attempt_number,
                 previous_attempt=previous,
+                previous_candidates=previous_candidates,
             )
             try:
                 generated = self._generator.generate(messages)
@@ -889,21 +878,59 @@ class HallucinationRepairService:
                     break
                 continue
 
-            attempt.decision = output.status
-            attempt.reason = output.reason or None
-            attempt.supporting_evidence = supporting
-
-            if output.status in {"REMOVED", "INSUFFICIENT_EVIDENCE"}:
-                attempt.status = output.status
+            if output.status == "no_valid_candidate":
+                attempt.decision = "INSUFFICIENT_EVIDENCE"
+                attempt.reason = output.correction_summary or None
+                attempt.status = "INSUFFICIENT_EVIDENCE"
                 attempt.duration_ms = round(
                     (time.perf_counter() - started) * 1000, 3
                 )
-                base.status = output.status
-                base.final_decision = output.status
+                base.status = "INSUFFICIENT_EVIDENCE"
+                base.final_decision = "INSUFFICIENT_EVIDENCE"
                 break
 
-            repaired = (output.repaired_claim or "").strip()
+            attempt.decision = "REPAIRED"
+            attempt.reason = output.correction_summary or None
+            attempt.changed_aspects = list(output.changed_aspects)
+            attempt.supporting_evidence = supporting
+
+            repaired = (output.corrected_claim or "").strip()
             attempt.repaired_claim = repaired
+            if is_unchanged_or_near_identical(
+                claim.claim,
+                repaired,
+                previous_candidates=previous_candidates,
+            ):
+                attempt.status = "RETRY_REQUIRED"
+                attempt.failure_reason = (
+                    "Candidate validation failed: the generated claim is "
+                    "unchanged or near-identical, superficial, or repeats a "
+                    "previous candidate."
+                )
+                attempt.duration_ms = round(
+                    (time.perf_counter() - started) * 1000, 3
+                )
+                if attempt_number >= attempts_limit:
+                    base.status = "UNRESOLVED"
+                    break
+                continue
+            try:
+                validate_candidate_facts(
+                    repaired,
+                    claim.claim,
+                    selected_evidence,
+                )
+            except RepairResponseError as exc:
+                attempt.status = "RETRY_REQUIRED"
+                attempt.failure_stage = exc.stage
+                attempt.failure_reason = str(exc)
+                attempt.duration_ms = round(
+                    (time.perf_counter() - started) * 1000, 3
+                )
+                if attempt_number >= attempts_limit:
+                    base.status = "UNRESOLVED"
+                    break
+                continue
             verification = self._verify_candidate(
                 repaired, selected_evidence, deadline=deadline
             )
@@ -916,14 +943,14 @@ class HallucinationRepairService:
                 attempt.status = "VERIFIED"
                 base.status = "VERIFIED"
                 base.final_claim = repaired
-                base.final_decision = output.status
+                base.final_decision = "REPAIRED"
                 base.included_in_final = True
                 break
 
             attempt.failure_reason = self._failure_reason(verification)
             attempt.status = "RETRY_REQUIRED"
-            base.final_claim = repaired
-            base.final_decision = output.status
+            base.final_claim = None
+            base.final_decision = None
             if attempt_number >= attempts_limit:
                 base.status = "UNRESOLVED"
                 break
@@ -940,43 +967,16 @@ class HallucinationRepairService:
         *,
         deadline: float,
     ) -> RepairVerification:
-        nli_status, nli_confidence, nli_explanation = self._verify_with_nli(
-            candidate, evidence, deadline=deadline
-        )
         guard_verdict, guard_probability, guard_raw = self._verify_with_guard(
             candidate, evidence, deadline=deadline
         )
         return RepairVerification(
-            nli_status=nli_status,
-            nli_confidence=nli_confidence,
-            nli_explanation=nli_explanation,
             guard_verdict=guard_verdict,
             guard_support_probability=guard_probability,
             guard_raw_label=guard_raw,
-            both_supported=(
-                nli_status == "supported" and guard_verdict == "supported"
-            ),
-            overall_status=self._overall_classification(
-                nli_status, guard_verdict
-            ),
+            accepted_by_guard=guard_verdict == "supported",
+            overall_status=self._overall_classification(guard_verdict),
         )
-
-    def _verify_with_nli(
-        self,
-        candidate: str,
-        evidence: Sequence[RepairEvidence],
-        *,
-        deadline: float,
-    ) -> tuple[ClaimVerdict | None, float | None, str | None]:
-        inputs = [self._verification_input(item) for item in evidence]
-        try:
-            result = self._verification_engine.verify(
-                candidate, inputs, deadline=deadline
-            )
-        except Exception as exc:  # noqa: BLE001 - NLI is an independent signal
-            logger.warning("NLI re-verification failed for repaired claim: %s", exc)
-            return None, None, f"NLI verification failed: {exc}"
-        return self._nli_result_summary(result)
 
     def _verify_with_guard(
         self,
@@ -1053,28 +1053,12 @@ class HallucinationRepairService:
 
     @staticmethod
     def _failure_reason(verification: RepairVerification) -> str:
-        if verification.overall_status == "conflicting_signals":
-            return (
-                "NLI contradicted the candidate while Hallucination Guard "
-                "supported it."
-            )
-        if verification.nli_status != "supported":
-            nli_reason = (
-                f"NLI returned {verification.nli_status}"
-                if verification.nli_status
-                else "NLI returned no usable verdict"
-            )
-        else:
-            nli_reason = "NLI supported the repaired claim"
-        if verification.guard_verdict != "supported":
-            guard_reason = (
-                f"Hallucination Guard returned {verification.guard_verdict}"
-                if verification.guard_verdict
-                else "Hallucination Guard returned no usable verdict"
-            )
-        else:
-            guard_reason = "Hallucination Guard supported the repaired claim"
-        return f"{nli_reason}; {guard_reason}."
+        if verification.guard_verdict is None:
+            return "Hallucination Guard returned no usable verdict."
+        return (
+            "Hallucination Guard returned "
+            f"{verification.guard_verdict}; candidate not accepted."
+        )
 
     # -- evidence selection ------------------------------------------------
 
@@ -1221,8 +1205,32 @@ class HallucinationRepairService:
             line_end = len(answer)
         prefix = answer[line_start:start]
         suffix = answer[end:line_end]
-        if _is_bullet_prefix(prefix) and suffix.strip() in {"", ".", ";", ",", ":"}:
+        without_citations = re.sub(
+            r"\s*\[\s*source\s+\d+(?:\s*[,;]\s*\d+)*\s*\]",
+            "",
+            suffix,
+            flags=re.IGNORECASE,
+        )
+        suffix_has_only_citations = (
+            without_citations.strip() in {"", ".", ";", ",", ":", "!", "?"}
+            and suffix.strip() != ""
+            and without_citations.strip() != suffix.strip()
+        )
+        suffix_has_only_punctuation = suffix.strip() in {
+            "",
+            ".",
+            ";",
+            ",",
+            ":",
+            "!",
+            "?",
+        }
+        if _is_bullet_prefix(prefix) and (
+            suffix_has_only_punctuation or suffix_has_only_citations
+        ):
             return line_start, min(len(answer), line_end + 1)
+        if suffix_has_only_citations:
+            return start, line_end
         return start, end
 
     @staticmethod
@@ -1283,20 +1291,6 @@ class HallucinationRepairService:
         return None
 
     @staticmethod
-    def _verification_input(item: RepairEvidence) -> VerificationEvidenceInput:
-        return VerificationEvidenceInput(
-            text=item.text,
-            evidence_id=item.evidence_id,
-            document_id=item.document_id,
-            filename=item.filename,
-            chunk_id=item.chunk_id,
-            chunk_index=item.chunk_index,
-            page_number=item.page_number,
-            retrieval_similarity=item.retrieval_similarity,
-            retrieval_score=item.retrieval_score,
-        )
-
-    @staticmethod
     def _nli_index(
         details: VerificationResult | None,
     ) -> tuple[
@@ -1327,22 +1321,17 @@ class HallucinationRepairService:
 
     @staticmethod
     def _overall_classification(
-        nli_status: ClaimVerdict | None,
         guard_verdict: HallucinationVerdict | None,
     ) -> RepairOverallClaimStatus:
-        if nli_status == "contradicted" and guard_verdict == "supported":
-            return "conflicting_signals"
-        if nli_status == "supported" and guard_verdict == "supported":
-            return "supported_by_both"
-        if nli_status == "supported":
-            return "supported_by_nli"
-        if guard_verdict == "supported":
-            return "supported_by_guard"
-        return "unsupported"
+        return (
+            "supported_by_guard"
+            if guard_verdict == "supported"
+            else "unsupported"
+        )
 
     @staticmethod
     def _is_supported(status: RepairOverallClaimStatus) -> bool:
-        return status == "supported_by_both"
+        return status == "supported_by_guard"
 
     @staticmethod
     def _nli_disagrees(

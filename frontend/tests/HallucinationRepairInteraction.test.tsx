@@ -12,6 +12,7 @@ import type {
   RagQueryResponse,
   RepairAttempt,
   RepairResult,
+  RepairSourceResponse,
 } from "../lib/types";
 
 import { latestRagResult } from "./ragResultFixture";
@@ -102,6 +103,48 @@ describe("HallucinationRepairPanel interaction", () => {
     expect(mockedGetRepairSource).not.toHaveBeenCalled();
   });
 
+  test("does not select a Guard-supported claim because its stored NLI is neutral", async () => {
+    const sourceWithNeutralNli: RepairSourceResponse = {
+      ...repairSource,
+      hallucination: {
+        ...repairSource.hallucination,
+        claims: repairSource.hallucination.claims.map((claim) => ({
+          ...claim,
+          verdict: "supported",
+          support_probability: 0.9,
+          nli_status: "neutral",
+          nli_confidence: 0.68,
+          nli_disagrees: true,
+        })),
+        summary: {
+          ...repairSource.hallucination.summary,
+          supported: 1,
+          potentially_hallucinated: 0,
+          nli_disagreements: 1,
+        },
+      },
+      overview: {
+        ...repairSource.overview,
+        supported: 1,
+        selected_for_repair: 0,
+        neutral: 1,
+        nli_disagreements: 1,
+      },
+    };
+    mockedGetRepairSource.mockResolvedValue(sourceWithNeutralNli);
+
+    render(<HallucinationRepairPanel />);
+
+    expect(await screen.findByText("0 repair candidate(s)")).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Confirm answer (no repair needed)" }),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(/NLI results are informational only/),
+    ).toBeTruthy();
+    expect(mockedRunRepair).not.toHaveBeenCalled();
+  });
+
   test("loads the repair source and runs repair when requested", async () => {
     mockedGetRepairSource.mockResolvedValue(repairSource);
     mockedRunRepair.mockResolvedValue({ ...repairResult, max_attempts: 1 });
@@ -127,7 +170,7 @@ describe("HallucinationRepairPanel interaction", () => {
 
     fireEvent.click(
       screen.getByRole("button", {
-        name: /repair claims not supported by both/i,
+        name: /repair claims flagged by hallucination guard/i,
       }),
     );
 
@@ -143,10 +186,17 @@ describe("HallucinationRepairPanel interaction", () => {
     expect(screen.getByText("Claim-by-claim repair trail")).toBeTruthy();
     expect(screen.getByText("Original Answer")).toBeTruthy();
     expect(screen.getByText("Total claims inspected")).toBeTruthy();
-    expect(screen.getByText("Supported by both (not sent)")).toBeTruthy();
-    expect(screen.getByText("Claims sent to Groq")).toBeTruthy();
-    expect(screen.getByText("Actual Groq repair attempts")).toBeTruthy();
-    expect(screen.getByRole("columnheader", { name: "NLI" })).toBeTruthy();
+    expect(
+      screen.getAllByText("Supported by Hallucination Guard").length,
+    ).toBeGreaterThan(0);
+    expect(screen.getByText("Groq API requests")).toBeTruthy();
+    expect(screen.getByText("Successful candidate attempts")).toBeTruthy();
+    expect(
+      screen.getByRole("columnheader", { name: "Actual NLI (mDeBERTa)" }),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(/NLI comparison \(informational only\)/),
+    ).toBeTruthy();
     expect(
       screen.getByRole("columnheader", { name: "Hallucination Guard" }),
     ).toBeTruthy();
@@ -155,9 +205,11 @@ describe("HallucinationRepairPanel interaction", () => {
     fireEvent.click(screen.getByRole("button", { name: /inspect/i }));
 
     expect(screen.getAllByText("Attempt 1").length).toBeGreaterThan(0);
-    expect(screen.getAllByText("Supported by Both").length).toBeGreaterThan(0);
     expect(
-      screen.getByText(/Selected because at least one initial model/),
+      screen.getAllByText("Supported by Hallucination Guard").length,
+    ).toBeGreaterThan(0);
+    expect(
+      screen.getByText(/Selected because Hallucination Guard flagged this claim/),
     ).toBeTruthy();
     for (const candidate of [
       "Acme was founded in 2014.",
@@ -165,11 +217,13 @@ describe("HallucinationRepairPanel interaction", () => {
     ]) {
       expect(screen.getAllByText(candidate).length).toBeGreaterThan(0);
     }
-    expect(screen.getAllByText("NLI Verification").length).toBeGreaterThanOrEqual(3);
+    expect(
+      screen.getAllByText("Actual NLI (mDeBERTa)").length,
+    ).toBeGreaterThanOrEqual(3);
+    expect(screen.queryByText(/Simulated NLI|DEMO MODE/)).toBeNull();
     expect(
       screen.getAllByText("Hallucination Guard Verification").length,
     ).toBeGreaterThanOrEqual(3);
-    expect(screen.getAllByText(/Confidence 62\.0%/).length).toBeGreaterThan(0);
     expect(screen.getAllByText(/Confidence 93\.0%/).length).toBeGreaterThan(0);
     expect(
       screen.getAllByText("Rate limited by Groq. Retrying in 10 seconds...")
@@ -211,6 +265,7 @@ describe("HallucinationRepairPanel interaction", () => {
       attempt_number: 1,
       status: "REPAIR_ERROR",
       repaired_claim: null,
+      changed_aspects: [],
       verification: null,
       error: "Malformed repair response: expected JSON.",
     };
@@ -317,7 +372,7 @@ describe("HallucinationRepairPanel interaction", () => {
     expect(mockedGetRepairSource).not.toHaveBeenCalled();
     expect(
       screen.getByRole("button", {
-        name: /repair claims not supported by both/i,
+        name: /repair claims flagged by hallucination guard/i,
       }),
     ).toHaveProperty("disabled", true);
   });

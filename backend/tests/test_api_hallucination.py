@@ -89,6 +89,7 @@ def test_hallucination_check_reuses_result_and_checks_every_claim(
     assert by_claim[ACME]["verdict"] == "supported"
     assert by_claim[ACME]["raw_model_label"] == "SUPPORTED"
     assert by_claim[ACME]["support_probability"] == 0.93
+    assert by_claim[ACME]["nli_status"] == "supported"
     assert by_claim[ACME]["evidence"][0]["page_number"] == 7
     assert by_claim[BETA]["verdict"] == "potentially_hallucinated"
     assert by_claim[BETA]["raw_model_label"] == "UNSUPPORTED"

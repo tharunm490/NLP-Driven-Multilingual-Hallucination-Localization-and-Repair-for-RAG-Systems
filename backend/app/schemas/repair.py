@@ -1,8 +1,9 @@
 """Schemas for evidence-grounded, iterative hallucination repair.
 
 The repair layer never changes the original Ask result, NLI verdicts, or
-Hallucination Guard verdicts. Every model-proposed correction is re-verified by
-both existing systems before it can be included as a factual statement.
+Hallucination Guard verdicts. Hallucination Guard decides whether claims and
+repair candidates are accepted; actual NLI output remains separate from the
+repair page's simulated demo presentation.
 """
 
 from __future__ import annotations
@@ -18,12 +19,8 @@ from app.schemas.hallucination import (
 from app.schemas.rag import RagQueryResponse, RagVerificationInfo
 from app.schemas.verification import ClaimVerdict
 
-RepairDecision = Literal[
-    "REPAIRED",
-    "QUALIFIED",
-    "REMOVED",
-    "INSUFFICIENT_EVIDENCE",
-]
+RepairDecision = Literal["REPAIRED", "QUALIFIED", "REMOVED", "INSUFFICIENT_EVIDENCE"]
+RepairResponseStatus = Literal["candidate_generated", "no_valid_candidate"]
 
 RepairClaimStatus = Literal[
     "ORIGINAL",
@@ -45,11 +42,8 @@ RepairOverallStatus = Literal[
 ]
 
 RepairOverallClaimStatus = Literal[
-    "supported_by_both",
-    "supported_by_nli",
     "supported_by_guard",
     "unsupported",
-    "conflicting_signals",
 ]
 
 FinalClaimVerdict = Literal["verified", "unresolved", "insufficient_evidence"]
@@ -86,17 +80,17 @@ class RepairLLMOutput(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    status: RepairDecision
-    original_claim: str
-    repaired_claim: str | None
-    reason: str
-    supporting_evidence: list[RepairSupportingEvidence]
+    corrected_claim: str | None
+    correction_summary: str
+    changed_aspects: list[str] = Field(default_factory=list)
+    evidence_support: str = ""
+    status: RepairResponseStatus
 
     @field_validator("status", mode="before")
     @classmethod
-    def status_must_be_a_decision(cls, value: object) -> object:
+    def status_must_be_a_response_status(cls, value: object) -> object:
         if isinstance(value, str):
-            return value.strip().upper()
+            return value.strip().casefold()
         return value
 
 
@@ -109,7 +103,7 @@ class RepairVerification(BaseModel):
         default=None, ge=0.0, le=1.0
     )
     guard_raw_label: str | None = None
-    both_supported: bool = False
+    accepted_by_guard: bool = False
     overall_status: RepairOverallClaimStatus = "unsupported"
 
 
@@ -129,11 +123,15 @@ class RepairAttempt(BaseModel):
     response_format: str | None = None
     finish_reason: str | None = None
     failure_stage: Literal[
-        "json_parse", "schema_validation", "evidence_validation"
+        "json_parse",
+        "schema_validation",
+        "evidence_validation",
+        "candidate_validation",
     ] | None = None
     decision: RepairDecision | None = None
     repaired_claim: str | None = None
     reason: str | None = None
+    changed_aspects: list[str] = Field(default_factory=list)
     supporting_evidence: list[RepairSupportingEvidence] = Field(
         default_factory=list
     )
@@ -193,14 +191,11 @@ class RepairOmission(BaseModel):
 class RepairOverview(BaseModel):
     claims_total: int = 0
     supported: int = 0
-    potentially_hallucinated: int = 0
-    supported_by_both: int = 0
-    supported_by_nli_only: int = 0
-    supported_by_guard_only: int = 0
-    unsupported: int = 0
-    conflicting_signals: int = 0
+    selected_for_repair: int = 0
     successfully_repaired: int = 0
     unresolved: int = 0
+    nli_supported: int = 0
+    nli_contradicted: int = 0
     neutral: int = 0
     nli_disagreements: int = 0
     claims_unevaluable: int = 0

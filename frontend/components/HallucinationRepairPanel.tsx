@@ -55,7 +55,7 @@ const REPAIR_STATUS_META: Record<
   RepairClaimStatus,
   { label: string; tone: Tone }
 > = {
-  ORIGINAL: { label: "No repair required", tone: "success" },
+  ORIGINAL: { label: "Supported (not sent)", tone: "success" },
   REPAIRING: { label: "Repairing", tone: "info" },
   REPAIRED_PENDING_VERIFICATION: {
     label: "Verifying candidate",
@@ -96,17 +96,11 @@ const OVERALL_CLAIM_META: Record<
   RepairOverallClaimStatus,
   { label: string; tone: Tone }
 > = {
-  supported_by_both: { label: "Supported by Both", tone: "success" },
-  supported_by_nli: { label: "Supported by NLI Only", tone: "success" },
   supported_by_guard: {
-    label: "Supported by Hallucination Guard Only",
+    label: "Supported by Hallucination Guard",
     tone: "success",
   },
   unsupported: { label: "Unsupported", tone: "error" },
-  conflicting_signals: {
-    label: "Conflicting Signals — Requires Review",
-    tone: "warning",
-  },
 };
 
 interface FinalSegment {
@@ -193,58 +187,25 @@ function buildStoredOverview(
   check: HallucinationCheckResponse,
 ): RepairOverview {
   const summary = result.verification?.details?.summary;
-  const statuses = check.claims.map((claim) => {
-    if (
-      claim.nli_status === "contradicted" &&
-      claim.verdict === "supported"
-    ) {
-      return "conflicting_signals";
-    }
-    if (claim.nli_status === "supported" && claim.verdict === "supported") {
-      return "supported_by_both";
-    }
-    if (claim.nli_status === "supported") {
-      return "supported_by_nli";
-    }
-    if (claim.verdict === "supported") {
-      return "supported_by_guard";
-    }
-    return "unsupported";
-  });
-  const supportedByBoth = statuses.filter(
-    (status) => status === "supported_by_both",
-  ).length;
-  const supportedByNliOnly = statuses.filter(
-    (status) => status === "supported_by_nli",
-  ).length;
-  const supportedByGuardOnly = statuses.filter(
-    (status) => status === "supported_by_guard",
-  ).length;
-  const unsupported = statuses.filter(
-    (status) => status === "unsupported",
-  ).length;
-  const conflictingSignals = statuses.filter(
-    (status) => status === "conflicting_signals",
-  ).length;
-  const supported =
-    supportedByBoth + supportedByNliOnly + supportedByGuardOnly;
   return {
     claims_total: check.summary.claims_total,
-    supported,
-    potentially_hallucinated: unsupported + conflictingSignals,
-    supported_by_both: supportedByBoth,
-    supported_by_nli_only: supportedByNliOnly,
-    supported_by_guard_only: supportedByGuardOnly,
-    unsupported,
-    conflicting_signals: conflictingSignals,
+    supported: check.claims.filter((claim) => claim.verdict === "supported")
+      .length,
+    selected_for_repair: check.claims.filter(
+      (claim) => claim.verdict === "potentially_hallucinated",
+    ).length,
     successfully_repaired: 0,
     unresolved: 0,
+    nli_supported: summary?.supported ?? result.verification?.supported ?? 0,
+    nli_contradicted:
+      summary?.contradicted ?? result.verification?.contradicted ?? 0,
     neutral: summary?.neutral ?? result.verification?.neutral ?? 0,
-    nli_disagreements: statuses.filter(
-      (status) =>
-        status === "supported_by_nli" ||
-        status === "supported_by_guard" ||
-        status === "conflicting_signals",
+    nli_disagreements: check.claims.filter(
+      (claim) =>
+        (claim.verdict === "supported" &&
+          ["neutral", "contradicted"].includes(claim.nli_status ?? "")) ||
+        (claim.verdict === "potentially_hallucinated" &&
+          claim.nli_status === "supported"),
     ).length,
     claims_unevaluable:
       summary?.claims_unevaluable ?? result.verification?.claims_unevaluable ?? 0,
@@ -344,11 +305,8 @@ function RepairOverviewCard({
   const excluded =
     overview.claims_unevaluable + overview.invalid_fragments_skipped;
   const stats = [
-    ["Supported by Both", overview.supported_by_both],
-    ["Supported by NLI Only", overview.supported_by_nli_only],
-    ["Supported by Hallucination Guard Only", overview.supported_by_guard_only],
-    ["Unsupported", overview.unsupported],
-    ["Conflicting Signals", overview.conflicting_signals],
+    ["Supported by Hallucination Guard", overview.supported],
+    ["Selected for Repair", overview.selected_for_repair],
     ["Successfully Repaired", overview.successfully_repaired],
     ["Unresolved", overview.unresolved],
   ] as const;
@@ -358,8 +316,8 @@ function RepairOverviewCard({
         <div>
           <h2>Repair overview</h2>
           <p className="section-description">
-            A claim bypasses repair only when both models support it. Every
-            other claim is selected for repair; model results remain separate.
+            Hallucination Guard is the primary decision model. Guard-supported
+            claims bypass Groq; only Guard-flagged claims enter repair.
           </p>
         </div>
         <StatusBadge tone="info">
@@ -377,9 +335,11 @@ function RepairOverviewCard({
       </div>
 
       <p className="note">
-        NLI confidence and Hallucination Guard support probability are shown
-        independently. The original Ask result and its stored verification are
-        never modified.
+        <strong>NLI comparison (informational only).</strong> Stored mDeBERTa
+        results: {overview.nli_supported} supported · {overview.nli_contradicted}{" "}
+        contradicted · {overview.neutral} neutral ·{" "}
+        {overview.nli_disagreements} disagreement(s) with Hallucination Guard.
+        NLI does not affect repair selection or candidate acceptance.
       </p>
       <p className="muted">
         Guard model: {check.model_name} · {check.summary.pairs_evaluated}{" "}
@@ -420,14 +380,13 @@ function RepairResultView({ repair }: { repair: RepairResult }) {
   const successfullyRepaired = repair.claims.filter(
     (claim) => claim.requires_repair && claim.status === "VERIFIED",
   ).length;
-  const supportedByBothNotSent = repair.claims.filter(
-    (claim) =>
-      !claim.requires_repair &&
-      claim.original_overall_status === "supported_by_both",
+  const guardSupportedNotSent = repair.claims.filter(
+    (claim) => !claim.requires_repair,
   ).length;
-  const claimsSentToGroq = repair.claims.filter(
-    (claim) => claim.attempts.length > 0,
-  ).length;
+  const groqApiRequests = repair.claims.reduce(
+    (total, claim) => total + claim.api_requests.length,
+    0,
+  );
   const groqRepairAttempts = repair.claims.reduce(
     (total, claim) => total + claim.attempts.length,
     0,
@@ -445,8 +404,8 @@ function RepairResultView({ repair }: { repair: RepairResult }) {
         <div>
           <h2>Repaired Answer</h2>
           <p className="section-description">
-            Contains unchanged claims supported by both models and corrected
-            claims accepted only after both models support them.
+            Includes claims supported by Hallucination Guard and corrected
+            claims accepted only after Guard supports each correction.
           </p>
         </div>
         <StatusBadge tone={meta.tone}>{meta.label}</StatusBadge>
@@ -480,7 +439,7 @@ function RepairResultView({ repair }: { repair: RepairResult }) {
         <span className={styles.legendItem}>
           <StatusBadge tone="success">Supported</StatusBadge>
           <span className="muted">
-            both NLI and Hallucination Guard support it
+            Hallucination Guard supports it
           </span>
         </span>
         <span className={styles.legendItem}>
@@ -503,12 +462,12 @@ function RepairResultView({ repair }: { repair: RepairResult }) {
           <p className="stat-value">{repair.claims.length}</p>
         </div>
         <div className="stat-card">
-          <span className="stat-label">Supported by both (not sent)</span>
-          <p className="stat-value">{supportedByBothNotSent}</p>
+          <span className="stat-label">Guard-supported (not sent)</span>
+          <p className="stat-value">{guardSupportedNotSent}</p>
         </div>
         <div className="stat-card">
-          <span className="stat-label">Claims sent to Groq</span>
-          <p className="stat-value">{claimsSentToGroq}</p>
+          <span className="stat-label">Groq API requests</span>
+          <p className="stat-value">{groqApiRequests}</p>
         </div>
         <div className="stat-card">
           <span className="stat-label">Successfully repaired</span>
@@ -525,7 +484,7 @@ function RepairResultView({ repair }: { repair: RepairResult }) {
           <p className="stat-value">{repair.overview.nli_disagreements}</p>
         </div>
         <div className="stat-card">
-          <span className="stat-label">Actual Groq repair attempts</span>
+          <span className="stat-label">Successful candidate attempts</span>
           <p className="stat-value">{groqRepairAttempts}</p>
         </div>
       </div>
@@ -704,7 +663,7 @@ function RepairResultView({ repair }: { repair: RepairResult }) {
       )}
 
       <div className={styles.resultMeta}>
-        <span>Maximum repair attempts: 3</span>
+        <span>Maximum repair attempts: {repair.max_attempts}</span>
         <span>
           {repair.model_provider ?? "unknown provider"} ·{" "}
           {repair.model_name ?? "unknown model"}
@@ -777,6 +736,12 @@ function AttemptItem({
           {attempt.reason}
         </p>
       )}
+      {attempt.changed_aspects.length > 0 && (
+        <p className="muted">
+          <span className={styles.attemptLabel}>Changed aspects: </span>
+          {attempt.changed_aspects.join("; ")}
+        </p>
+      )}
       {(attempt.response_format || attempt.finish_reason) && (
         <p className="muted">
           <span className={styles.attemptLabel}>Response: </span>
@@ -788,7 +753,9 @@ function AttemptItem({
       )}
       {attempt.failure_reason && (
         <p className="muted">
-          <span className={styles.attemptLabel}>Verification: </span>
+          <span className={styles.attemptLabel}>
+            {verification ? "Verification: " : "Candidate validation: "}
+          </span>
           {attempt.failure_reason}
         </p>
       )}
@@ -806,7 +773,7 @@ function AttemptItem({
       {verification && (
         <dl className={`details-grid details-grid-2 ${styles.attemptVerification}`}>
           <div>
-            <dt>NLI Verification</dt>
+            <dt>Actual NLI (mDeBERTa)</dt>
             <dd>
               {verification.nli_status ? (
                 <>
@@ -860,7 +827,7 @@ function AttemptItem({
           </div>
         </dl>
       )}
-      {!verification && !attempt.error && (
+      {!verification && !attempt.error && !attempt.failure_reason && (
         <p className="muted">No verification result was stored for this attempt.</p>
       )}
       {finalAttempt && (
@@ -1105,8 +1072,8 @@ function ClaimRow({
                 <dt>Repair selection</dt>
                 <dd>
                   {claim.requires_repair
-                    ? "Selected because at least one initial model did not return Supported."
-                    : "Kept unchanged because both initial models returned Supported."}
+                    ? "Selected because Hallucination Guard flagged this claim."
+                    : "Kept unchanged because Hallucination Guard returned Supported."}
                 </dd>
               </div>
               <div>
@@ -1193,7 +1160,7 @@ function ClaimRow({
                     ? claim.selected_evidence.length === 0
                       ? "No Groq request was made because no claim-specific evidence was available."
                       : "No repair request was recorded for this claim."
-                    : "No repair was attempted because both models supported this claim."}
+                    : "No repair was attempted because Hallucination Guard supported this claim."}
                 </p>
               ) : (
                 <ol className={styles.attemptList}>
@@ -1268,7 +1235,7 @@ function ClaimTrail({ repair }: { repair: RepairResult }) {
           <thead>
             <tr>
               <th>Original claim</th>
-              <th>NLI</th>
+              <th>Actual NLI (mDeBERTa)</th>
               <th>Hallucination Guard</th>
               <th>Overall</th>
               <th>Repair result</th>
@@ -1479,7 +1446,9 @@ export default function HallucinationRepairPanel() {
 
   const alreadyRepaired = repair !== null;
   const repairCandidateCount = source
-    ? source.overview.claims_total - source.overview.supported_by_both
+    ? source.hallucination.claims.filter(
+        (claim) => claim.verdict === "potentially_hallucinated",
+      ).length
     : 0;
   const repairButtonLabel = running
     ? "Repairing claims..."
@@ -1487,7 +1456,9 @@ export default function HallucinationRepairPanel() {
       ? "Repair completed"
       : sourceLoading
         ? "Preparing..."
-        : "Repair claims not supported by both";
+        : hasAnswer && repairCandidateCount === 0
+          ? "Confirm answer (no repair needed)"
+          : "Repair claims flagged by Hallucination Guard";
 
   return (
     <div className="stack">
@@ -1632,7 +1603,7 @@ export default function HallucinationRepairPanel() {
         {running && (
           <ProcessingStatus
             status="loading"
-            message="Repairing claims not supported by both models..."
+            message="Repairing claims flagged by Hallucination Guard..."
             detail={`Each candidate is regenerated from the supplied evidence and independently re-verified, up to ${maxAttempts} attempt(s).`}
           />
         )}
@@ -1648,8 +1619,9 @@ export default function HallucinationRepairPanel() {
           source &&
           repairCandidateCount === 0 && (
             <p className="note">
-              Both models support every claim. Running repair confirms the
-              answer without changing its text.
+              Hallucination Guard supports every claim, so none were selected
+              for repair. Stored NLI results are informational only and do not
+              change repair eligibility. You can confirm the unchanged answer.
             </p>
           )}
       </section>

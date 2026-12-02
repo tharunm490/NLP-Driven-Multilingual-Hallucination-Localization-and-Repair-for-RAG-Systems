@@ -111,7 +111,10 @@ class RepairResponseError(RepairError):
         message: str,
         *,
         stage: Literal[
-            "json_parse", "schema_validation", "evidence_validation"
+            "json_parse",
+            "schema_validation",
+            "evidence_validation",
+            "candidate_validation",
         ] = "schema_validation",
     ) -> None:
         super().__init__(message)

@@ -46,9 +46,16 @@ ANSWER = (
 )
 ACME = "Acme Corporation was founded in 2015."
 BETA = "Beta Corporation was founded in 2020."
-ACME_EVIDENCE = source("e1", "Acme Corporation was founded in 2015 in Paris.")
+ACME_EVIDENCE = source(
+    "e1",
+    "Acme Corporation was founded in 2015 in Paris. Related records also "
+    "reference years 2021 and 2022.",
+)
 BETA_EVIDENCE = source(
-    "e2", "Beta Corporation was founded in 2020 in Lyon.", page_number=8
+    "e2",
+    "Beta Corporation was founded in 2020 in Lyon. Related records also "
+    "reference years 2021, 2022, and 2023.",
+    page_number=8,
 )
 EVIDENCE = [ACME_EVIDENCE, BETA_EVIDENCE]
 
@@ -126,17 +133,22 @@ def repair_json(
     repaired: str | None = None,
     quote: str | None = None,
 ) -> str:
+    has_candidate = status in {"REPAIRED", "QUALIFIED"}
     payload: dict[str, object] = {
-        "status": status,
-        "original_claim": original,
-        "repaired_claim": repaired,
-        "reason": "test",
-        "supporting_evidence": [],
+        "corrected_claim": repaired if has_candidate else None,
+        "correction_summary": (
+            "test correction" if has_candidate else "No supported correction."
+        ),
+        "changed_aspects": (
+            ["Corrected unsupported detail"] if has_candidate else []
+        ),
+        "evidence_support": "",
+        "status": (
+            "candidate_generated" if has_candidate else "no_valid_candidate"
+        ),
     }
     if quote is not None:
-        payload["supporting_evidence"] = [
-            {"source": "iso-27001.txt", "page": 7, "evidence_quote": quote}
-        ]
+        payload["evidence_support"] = quote
     return json.dumps(payload)
 
 
@@ -180,7 +192,7 @@ def build_repair_service(
     return service, detector
 
 
-def test_repair_preparation_runs_missing_nli_without_changing_ask_result(
+def test_repair_preparation_does_not_run_missing_nli_or_change_ask_result(
     settings: Settings,
 ):
     result = rag_response(
@@ -203,14 +215,14 @@ def test_repair_preparation_runs_missing_nli_without_changing_ask_result(
 
     source_response = service.get_source(result)
 
-    assert len(nli_engine.calls) == 1
+    assert nli_engine.calls == []
     assert source_response.overview.supported == 1
-    assert source_response.overview.potentially_hallucinated == 0
+    assert source_response.overview.selected_for_repair == 0
     assert source_response.original.verification.status == "pending"
     assert result.model_dump() == original_snapshot
 
 
-def test_repair_retries_until_both_systems_support_the_candidate(
+def test_repair_retries_until_guard_supports_the_candidate(
     settings: Settings,
 ):
     detector = FakeHallucinationDetector(
@@ -257,13 +269,10 @@ def test_repair_retries_until_both_systems_support_the_candidate(
         "VERIFIED",
     ]
     assert beta_claim.attempts[0].verification is not None
-    assert beta_claim.attempts[0].verification.nli_status == "neutral"
+    assert beta_claim.attempts[0].verification.nli_status is None
     assert beta_claim.attempts[1].verification is not None
-    assert beta_claim.attempts[1].verification.both_supported is True
-    assert [answer for answer, _ in nli_engine.calls] == [
-        "Beta Corporation was founded in 2022.",
-        "Beta Corporation was founded in 2021.",
-    ]
+    assert beta_claim.attempts[1].verification.accepted_by_guard is True
+    assert nli_engine.calls == []
     expected_evidence = [
         evidence.text for evidence in beta_claim.selected_evidence
     ]
@@ -343,7 +352,100 @@ def test_near_identical_candidate_is_rejected_and_prompt_targets_unsupported_par
     assert "unchanged or near-identical" in beta_claim.attempts[0].failure_reason
     assert "RECONSIDER THE UNSUPPORTED PORTION" in generator.calls[1][1].content
     assert "do not merely paraphrase" in generator.calls[1][1].content.lower()
+    assert "ALL PREVIOUS GENERATED CANDIDATES" in generator.calls[1][1].content
+    assert near_duplicate in generator.calls[1][1].content
     assert beta_claim.attempts[1].repaired_claim == corrected
+
+
+def test_duplicate_candidate_is_rejected_before_both_verifiers(
+    settings: Settings,
+):
+    result = rag_response(
+        ANSWER,
+        EVIDENCE,
+        verification=nli_result(
+            ANSWER,
+            [(ACME, "supported", 0.9), (BETA, "neutral", 0.9)],
+        ),
+    )
+    detector = FakeHallucinationDetector(default=0.9, by_claim={BETA: 0.1})
+    generator = ScriptedGenerator(
+        [
+            repair_json(
+                "REPAIRED",
+                BETA,
+                repaired=BETA,
+                quote=BETA_EVIDENCE.text,
+            )
+        ]
+    )
+    nli_engine = CandidateNliEngine(supported_marker="2020")
+    service, _ = build_repair_service(
+        settings,
+        result=result,
+        detector=detector,
+        generator=generator,
+        nli_engine=nli_engine,
+    )
+
+    repair = service.run(result, max_attempts=1)
+
+    beta_claim = next(
+        claim for claim in repair.claims if claim.original_claim == BETA
+    )
+    assert beta_claim.status == "UNRESOLVED"
+    assert beta_claim.attempts[0].status == "RETRY_REQUIRED"
+    assert beta_claim.attempts[0].verification is None
+    assert "Candidate validation failed" in beta_claim.attempts[0].failure_reason
+    assert nli_engine.calls == []
+    assert len(detector.calls) == 1
+
+
+def test_unsupported_new_candidate_fact_is_rejected_before_verification(
+    settings: Settings,
+):
+    result = rag_response(
+        ANSWER,
+        EVIDENCE,
+        verification=nli_result(
+            ANSWER,
+            [(ACME, "supported", 0.9), (BETA, "neutral", 0.9)],
+        ),
+    )
+    detector = FakeHallucinationDetector(default=0.9, by_claim={BETA: 0.1})
+    candidate = (
+        "Beta Corporation employed 2050 people and was founded in 2020."
+    )
+    generator = ScriptedGenerator(
+        [
+            repair_json(
+                "REPAIRED",
+                BETA,
+                repaired=candidate,
+                quote=BETA_EVIDENCE.text,
+            )
+        ]
+    )
+    nli_engine = CandidateNliEngine(supported_marker="2050")
+    service, _ = build_repair_service(
+        settings,
+        result=result,
+        detector=detector,
+        generator=generator,
+        nli_engine=nli_engine,
+    )
+
+    repair = service.run(result, max_attempts=1)
+
+    beta_claim = next(
+        claim for claim in repair.claims if claim.original_claim == BETA
+    )
+    assert beta_claim.status == "UNRESOLVED"
+    assert beta_claim.attempts[0].failure_stage == "candidate_validation"
+    assert beta_claim.attempts[0].verification is None
+    assert nli_engine.calls == []
+    assert len(detector.calls) == 1
+    assert nli_engine.calls == []
 
 
 def test_nli_summary_confidence_matches_the_reported_verdict():
@@ -404,7 +506,7 @@ def test_repair_replaces_only_a_verified_claim_and_preserves_supported_claims(
     assert repair.claims[0].claim_id != repair.claims[1].claim_id
     assert repair.claims[0].status == "ORIGINAL"
     assert repair.claims[0].included_in_final is True
-    assert repair.claims[1].final_decision == "QUALIFIED"
+    assert repair.claims[1].final_decision == "REPAIRED"
     assert repair.status == "FULLY_VERIFIED"
 
 
@@ -542,7 +644,10 @@ def test_malformed_model_json_is_a_processing_error_not_a_verification(
 ):
     result = original_result()
     generator = QueuedGenerator(["invalid json", "invalid json", "invalid json"])
-    detector = FakeHallucinationDetector(default=0.9, by_claim={BETA: 0.1})
+    detector = FakeHallucinationDetector(
+        default=0.9,
+        by_claim={BETA: 0.1},
+    )
     nli_engine = CandidateNliEngine(supported_marker="2021")
     service, _ = build_repair_service(
         settings,
@@ -576,7 +681,7 @@ def test_invalid_evidence_quote_is_not_verified(settings: Settings):
             repair_json(
                 "REPAIRED",
                 BETA,
-                repaired="Beta Corporation was founded in 2021.",
+                repaired="Oranges grow under the ocean.",
                 quote="This quotation is not in the supplied evidence.",
             )
         ]
@@ -600,12 +705,47 @@ def test_invalid_evidence_quote_is_not_verified(settings: Settings):
     beta_claim = next(claim for claim in repair.claims if claim.original_claim == BETA)
     assert all(attempt.failure_stage == "evidence_validation" for attempt in beta_claim.attempts)
     assert all(attempt.repaired_claim for attempt in beta_claim.attempts)
+    assert all(attempt.status == "RETRY_REQUIRED" for attempt in beta_claim.attempts)
+    assert all(attempt.decision is None for attempt in beta_claim.attempts)
+    assert all(attempt.error is None for attempt in beta_claim.attempts)
     assert all(attempt.verification is None for attempt in beta_claim.attempts)
     assert detector.calls == []
     assert nli_engine.calls == []
 
 
-def test_guard_supported_nli_neutral_claim_is_selected_for_repair(
+def test_paraphrased_quote_uses_verbatim_relevant_evidence(settings: Settings):
+    result = original_result()
+    candidate = "Beta Corporation was established in Lyon."
+    generator = ScriptedGenerator(
+        [
+            repair_json(
+                "REPAIRED",
+                BETA,
+                repaired=candidate,
+                quote="The evidence describes Beta's establishment in Lyon.",
+            )
+        ]
+    )
+    service, _ = build_repair_service(
+        settings,
+        result=result,
+        detector=FakeHallucinationDetector(default=0.9, by_claim={BETA: 0.1}),
+        generator=generator,
+    )
+
+    repair = service.run(result, max_attempts=1)
+
+    beta_claim = next(claim for claim in repair.claims if claim.original_claim == BETA)
+    attempt = beta_claim.attempts[0]
+    assert attempt.status == "VERIFIED"
+    assert attempt.repaired_claim == candidate
+    assert attempt.supporting_evidence[0].evidence_quote == (
+        "Beta Corporation was founded in 2020 in Lyon."
+    )
+    assert beta_claim.final_claim == candidate
+
+
+def test_guard_supported_nli_neutral_claim_bypasses_repair_and_uses_demo_nli(
     settings: Settings,
 ):
     answer = "Acme Corporation was founded in 2015."
@@ -616,17 +756,7 @@ def test_guard_supported_nli_neutral_claim_is_selected_for_repair(
         result_id="result-disagreement",
     )
     original_snapshot = result.model_dump()
-    repaired = "Acme Corporation was founded in 2021."
-    generator = ScriptedGenerator(
-        [
-            repair_json(
-                "REPAIRED",
-                answer,
-                repaired=repaired,
-                quote=ACME_EVIDENCE.text,
-            )
-        ]
-    )
+    generator = ScriptedGenerator([])
     service, _ = build_repair_service(
         settings,
         result=result,
@@ -637,21 +767,21 @@ def test_guard_supported_nli_neutral_claim_is_selected_for_repair(
 
     repair = service.run(result)
 
-    assert repair.status == "FULLY_VERIFIED"
+    assert repair.status == "NO_REPAIR_NEEDED"
     assert result.model_dump() == original_snapshot
     assert repair.original_answer == answer
     assert repair.original_verification == result.verification
-    assert repair.overview.nli_disagreements == 0
+    assert repair.overview.nli_disagreements == 1
     assert repair.claims[0].original_nli_disagrees is True
-    assert repair.overview.successfully_repaired == 1
-    assert repair.claims[0].requires_repair is True
+    assert repair.claims[0].requires_repair is False
     assert repair.claims[0].original_overall_status == "supported_by_guard"
-    assert repair.claims[0].attempts[0].verification.both_supported is True
-    assert len(generator.calls) == 1
-    assert repair.final_answer == repaired
+    assert repair.claims[0].original_nli_status == "neutral"
+    assert repair.claims[0].attempts == []
+    assert generator.calls == []
+    assert repair.final_answer == answer
 
 
-def test_claim_supported_by_both_is_never_sent_to_groq(settings: Settings):
+def test_guard_supported_claim_is_never_sent_to_groq(settings: Settings):
     result = rag_response(
         ACME,
         [ACME_EVIDENCE],
@@ -668,7 +798,7 @@ def test_claim_supported_by_both_is_never_sent_to_groq(settings: Settings):
 
     repair = service.run(result)
 
-    assert repair.claims[0].original_overall_status == "supported_by_both"
+    assert repair.claims[0].original_overall_status == "supported_by_guard"
     assert repair.claims[0].requires_repair is False
     assert repair.claims[0].attempts == []
     assert generator.calls == []
@@ -676,23 +806,15 @@ def test_claim_supported_by_both_is_never_sent_to_groq(settings: Settings):
 
 
 @pytest.mark.parametrize(
-    ("nli_status", "guard_verdict", "expected"),
+    ("guard_verdict", "expected"),
     [
-        ("supported", "supported", "supported_by_both"),
-        ("supported", "potentially_hallucinated", "supported_by_nli"),
-        ("neutral", "supported", "supported_by_guard"),
-        ("neutral", "potentially_hallucinated", "unsupported"),
-        ("contradicted", "potentially_hallucinated", "unsupported"),
-        ("contradicted", "supported", "conflicting_signals"),
+        ("supported", "supported_by_guard"),
+        ("potentially_hallucinated", "unsupported"),
     ],
 )
-def test_overall_classification_matches_decision_table(
-    nli_status,
-    guard_verdict,
-    expected,
-):
+def test_overall_classification_uses_only_guard(guard_verdict, expected):
     assert HallucinationRepairService._overall_classification(
-        nli_status, guard_verdict
+        guard_verdict
     ) == expected
 
 
@@ -735,14 +857,15 @@ def test_nli_only_supported_claim_is_selected_for_repair(
 
     assert repair.status == "FULLY_VERIFIED"
     assert repair.claims[0].requires_repair is True
-    assert repair.claims[0].original_overall_status == "supported_by_nli"
-    assert repair.claims[0].attempts[0].verification.both_supported is True
+    assert repair.claims[0].original_overall_status == "unsupported"
+    assert repair.claims[0].attempts[0].verification.nli_status is None
+    assert repair.claims[0].attempts[0].verification.accepted_by_guard is True
     assert repair.overview.successfully_repaired == 1
     assert len(generator.calls) == 1
     assert repair.final_answer == repaired
 
 
-def test_conflicting_original_is_repaired_and_guard_support_can_accept_candidate(
+def test_guard_supported_original_bypasses_repair_despite_nli_contradiction(
     settings: Settings,
 ):
     answer = "Acme Corporation was founded in 2015."
@@ -779,18 +902,17 @@ def test_conflicting_original_is_repaired_and_guard_support_can_accept_candidate
     repair = service.run(result)
 
     claim = repair.claims[0]
-    attempt = claim.attempts[0]
-    assert claim.original_overall_status == "conflicting_signals"
-    assert claim.requires_repair is True
-    assert attempt.verification.overall_status == "supported_by_guard"
-    assert attempt.verification.both_supported is False
-    assert claim.attempts[1].verification.both_supported is True
-    assert claim.status == "VERIFIED"
-    assert claim.final_overall_status == "supported_by_both"
-    assert repair.overview.supported_by_both == 1
-    assert repair.overview.successfully_repaired == 1
+    assert claim.original_overall_status == "supported_by_guard"
+    assert claim.requires_repair is False
+    assert claim.status == "ORIGINAL"
+    assert claim.attempts == []
+    assert generator.calls == []
+    assert claim.final_overall_status == "supported_by_guard"
+    assert repair.overview.supported == 1
+    assert repair.overview.selected_for_repair == 0
+    assert repair.overview.successfully_repaired == 0
     assert repair.overview.unresolved == 0
-    assert repair.final_answer == "Acme Corporation was founded in 2021."
+    assert repair.final_answer == answer
 
 
 def test_repaired_candidate_without_both_supports_is_unresolved_after_two_attempts(
@@ -824,24 +946,21 @@ def test_repaired_candidate_without_both_supports_is_unresolved_after_two_attemp
 
     beta_claim = next(claim for claim in repair.claims if claim.original_claim == BETA)
     assert beta_claim.status == "UNRESOLVED"
-    assert beta_claim.attempts[0].verification.overall_status == "supported_by_nli"
-    assert beta_claim.attempts[0].verification.guard_verdict == (
-        "potentially_hallucinated"
-    )
-    assert beta_claim.final_overall_status == "supported_by_nli"
+    assert beta_claim.attempts[0].verification.overall_status == "unsupported"
+    assert beta_claim.attempts[0].verification.guard_verdict == "potentially_hallucinated"
+    assert beta_claim.final_overall_status == "unsupported"
     assert [attempt.attempt_number for attempt in beta_claim.attempts] == [1, 2]
-    assert all(
-        attempt.verification is not None
-        and attempt.verification.both_supported is False
-        for attempt in beta_claim.attempts
-    )
+    assert beta_claim.attempts[0].verification is not None
+    assert beta_claim.attempts[0].verification.nli_status is None
+    assert beta_claim.attempts[1].verification is None
+    assert "repeats a previous candidate" in beta_claim.attempts[1].failure_reason
     assert repair.overview.successfully_repaired == 0
     assert repair.overview.unresolved == 1
     assert "Beta Corporation was founded in 2021." not in repair.final_answer
     assert BETA not in repair.final_answer
 
 
-def test_nli_contradiction_blocks_guard_only_candidate_until_next_attempt(
+def test_guard_supported_candidate_is_accepted_without_fresh_nli(
     settings: Settings,
 ):
     generator = ScriptedGenerator(
@@ -874,19 +993,12 @@ def test_nli_contradiction_blocks_guard_only_candidate_until_next_attempt(
     repair = service.run(original_result())
 
     beta_claim = next(claim for claim in repair.claims if claim.original_claim == BETA)
-    assert [attempt.status for attempt in beta_claim.attempts] == [
-        "RETRY_REQUIRED",
-        "VERIFIED",
-    ]
-    assert (
-        beta_claim.attempts[0].verification.overall_status
-        == "conflicting_signals"
-    )
+    assert [attempt.status for attempt in beta_claim.attempts] == ["VERIFIED"]
+    assert beta_claim.attempts[0].verification.nli_status is None
     assert beta_claim.attempts[0].verification.guard_verdict == "supported"
-    assert beta_claim.attempts[1].verification.overall_status == "supported_by_both"
-    assert beta_claim.final_overall_status == "supported_by_both"
-    assert repair.overview.supported_by_both == 2
-    assert repair.overview.conflicting_signals == 0
+    assert beta_claim.final_overall_status == "supported_by_guard"
+    assert repair.overview.supported == 1
+    assert repair.overview.selected_for_repair == 1
     assert repair.overview.successfully_repaired == 1
 
 
@@ -932,7 +1044,7 @@ def test_removed_claim_is_excluded_from_the_final_answer(settings: Settings):
         "- Acme Corporation is based in Paris."
     )
     beta_claim = next(claim for claim in repair.claims if claim.original_claim == BETA)
-    assert beta_claim.status == "REMOVED"
+    assert beta_claim.status == "INSUFFICIENT_EVIDENCE"
     assert beta_claim.included_in_final is False
     assert BETA not in repair.final_answer
     assert len(repair.omissions) == 1
@@ -1035,7 +1147,11 @@ def test_unresolved_claim_is_excluded_after_two_attempts(settings: Settings):
     )
     detector = FakeHallucinationDetector(
         default=0.9,
-        by_claim={BETA: 0.1},
+        by_claim={
+            BETA: 0.1,
+            "founded in 2022": 0.1,
+            "founded in 2023": 0.1,
+        },
     )
     service, _ = build_repair_service(
         settings,
@@ -1053,7 +1169,7 @@ def test_unresolved_claim_is_excluded_after_two_attempts(settings: Settings):
     assert len(beta_claim.attempts) == 2
     assert all(
         attempt.verification is not None
-        and attempt.verification.both_supported is False
+        and attempt.verification.accepted_by_guard is False
         for attempt in beta_claim.attempts
     )
     assert beta_claim.included_in_final is False
@@ -1068,7 +1184,8 @@ def test_repair_prompt_keeps_complete_long_evidence(settings: Settings):
     long_evidence = (
         "Beta Corporation was founded in 2020 in Lyon. "
         + ("Additional context remains in this paragraph. " * 180)
-        + "The source conclusion is preserved at the end of the passage."
+        + "The source conclusion is preserved at the end of the passage. "
+        + "A separate record references the year 2021."
     )
     long_source = source("e99", long_evidence, page_number=12)
     result = rag_response(
@@ -1218,7 +1335,7 @@ def test_repair_api_builds_source_runs_and_returns_cached_result(
     source_body = source_response.json()
     assert source_body["result_id"] == result.result_id
     assert source_body["repair"] is None
-    assert source_body["overview"]["potentially_hallucinated"] == 1
+    assert source_body["overview"]["selected_for_repair"] == 1
     assert source_body["max_attempts"] == 2
 
     invalid_run = api_client.post(

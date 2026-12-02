@@ -518,11 +518,8 @@ export type FinalClaimVerdict =
   | "insufficient_evidence";
 
 export type RepairOverallClaimStatus =
-  | "supported_by_both"
-  | "supported_by_nli"
   | "supported_by_guard"
-  | "unsupported"
-  | "conflicting_signals";
+  | "unsupported";
 
 export interface RepairEvidence {
   evidence_id: string;
@@ -551,7 +548,7 @@ export interface RepairVerification {
   guard_verdict: HallucinationVerdict | null;
   guard_support_probability: number | null;
   guard_raw_label: string | null;
-  both_supported: boolean;
+  accepted_by_guard: boolean;
   overall_status: RepairOverallClaimStatus;
 }
 
@@ -566,10 +563,12 @@ export interface RepairAttempt {
     | "json_parse"
     | "schema_validation"
     | "evidence_validation"
+    | "candidate_validation"
     | null;
   decision: RepairDecision | null;
   repaired_claim: string | null;
   reason: string | null;
+  changed_aspects: string[];
   supporting_evidence: RepairSupportingEvidence[];
   verification: RepairVerification | null;
   failure_reason: string | null;
@@ -635,14 +634,11 @@ export interface RepairOmission {
 export interface RepairOverview {
   claims_total: number;
   supported: number;
-  potentially_hallucinated: number;
-  supported_by_both: number;
-  supported_by_nli_only: number;
-  supported_by_guard_only: number;
-  unsupported: number;
-  conflicting_signals: number;
+  selected_for_repair: number;
   successfully_repaired: number;
   unresolved: number;
+  nli_supported: number;
+  nli_contradicted: number;
   neutral: number;
   nli_disagreements: number;
   claims_unevaluable: number;

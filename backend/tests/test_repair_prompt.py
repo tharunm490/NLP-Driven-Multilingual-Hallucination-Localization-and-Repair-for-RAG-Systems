@@ -11,6 +11,7 @@ from app.schemas.repair import RepairEvidence
 from app.services.repair_prompt import (
     is_unchanged_or_near_identical,
     parse_repair_response,
+    validate_candidate_facts,
     validate_supporting_evidence,
 )
 
@@ -21,21 +22,15 @@ EVIDENCE_QUOTE = "requires access controls for confidential information"
 
 def _payload(
     *,
-    repaired_claim: object = 'The policy requires access controls.\nIt says, "confidential information".',
+    corrected_claim: object = 'The policy requires access controls.\nIt says, "confidential information".',
     evidence_quote: str = EVIDENCE_QUOTE,
 ) -> dict[str, object]:
     return {
-        "status": "REPAIRED",
-        "original_claim": ORIGINAL_CLAIM,
-        "repaired_claim": repaired_claim,
-        "reason": "Narrowed the claim to the passage.",
-        "supporting_evidence": [
-            {
-                "source": "policy.pdf",
-                "page": 4,
-                "evidence_quote": evidence_quote,
-            }
-        ],
+        "corrected_claim": corrected_claim,
+        "correction_summary": "Narrowed the claim to the passage.",
+        "changed_aspects": ["Removed unsupported details."],
+        "evidence_support": evidence_quote,
+        "status": "candidate_generated",
     }
 
 
@@ -71,7 +66,7 @@ def test_parse_repair_response_formats(wrap):
 
     output = parse_repair_response(wrap(encoded), ORIGINAL_CLAIM)
 
-    assert output.repaired_claim == (
+    assert output.corrected_claim == (
         'The policy requires access controls.\nIt says, "confidential information".'
     )
 
@@ -79,31 +74,51 @@ def test_parse_repair_response_formats(wrap):
 @pytest.mark.parametrize(
     ("mode", "message"),
     [
-        ("missing_reason", "reason"),
-        ("incorrect_type", "repaired_claim"),
+        ("missing_summary", "correction_summary"),
+        ("incorrect_type", "corrected_claim"),
         ("empty_claim", "non-empty"),
     ],
-    ids=["missing-required-field", "incorrect-field-type", "empty-claim"],
+    ids=[
+        "missing-required-field",
+        "incorrect-field-type",
+        "empty-claim",
+    ],
 )
 def test_invalid_repair_schema_is_rejected(mode, message):
     payload = _payload()
-    if mode == "missing_reason":
-        payload.pop("reason")
+    if mode == "missing_summary":
+        payload.pop("correction_summary")
     elif mode == "incorrect_type":
-        payload["repaired_claim"] = 12
-    else:
-        payload["repaired_claim"] = ""
-
+        payload["corrected_claim"] = 12
+    elif mode == "empty_claim":
+        payload["corrected_claim"] = ""
     with pytest.raises(RepairResponseError, match=message) as error:
         parse_repair_response(json.dumps(payload), ORIGINAL_CLAIM)
 
     assert error.value.stage == "schema_validation"
 
 
+@pytest.mark.parametrize("remove_field", [False, True])
+def test_missing_changed_aspects_are_derived_from_candidate(remove_field: bool):
+    payload = _payload()
+    if remove_field:
+        payload.pop("changed_aspects")
+    else:
+        payload["changed_aspects"] = []
+
+    output = parse_repair_response(json.dumps(payload), ORIGINAL_CLAIM)
+
+    assert output.changed_aspects
+    assert "Replaced" in output.changed_aspects[0]
+
+
 def test_invalid_evidence_quote_is_rejected_before_verification():
     output = parse_repair_response(
         json.dumps(
-            _payload(evidence_quote="This sentence is not in the evidence.")
+            _payload(
+                corrected_claim="Oranges grow under the ocean.",
+                evidence_quote="This sentence is not in the evidence.",
+            )
         ),
         ORIGINAL_CLAIM,
     )
@@ -112,6 +127,38 @@ def test_invalid_evidence_quote_is_rejected_before_verification():
         validate_supporting_evidence(output, _evidence())
 
     assert error.value.stage == "evidence_validation"
+
+
+@pytest.mark.parametrize(
+    "evidence_quote",
+    ["", "The policy controls access for confidential data.", None],
+)
+def test_missing_or_paraphrased_quote_uses_verbatim_relevant_evidence(
+    evidence_quote: str | None,
+):
+    payload = _payload(
+        corrected_claim="The policy requires access controls for confidential information.",
+        evidence_quote=evidence_quote or "",
+    )
+    if evidence_quote is None:
+        payload.pop("evidence_support")
+    output = parse_repair_response(json.dumps(payload), ORIGINAL_CLAIM)
+
+    supporting = validate_supporting_evidence(output, _evidence())
+
+    assert len(supporting) == 1
+    assert supporting[0].evidence_quote == EVIDENCE_TEXT
+
+
+def test_candidate_with_new_unsupported_number_is_rejected():
+    with pytest.raises(RepairResponseError, match="introduces a numeric fact") as error:
+        validate_candidate_facts(
+            "The policy requires access controls for 2030 accounts.",
+            ORIGINAL_CLAIM,
+            _evidence(),
+        )
+
+    assert error.value.stage == "candidate_validation"
 
 
 @pytest.mark.parametrize(
@@ -139,3 +186,14 @@ def test_detects_unchanged_or_near_identical_repairs(
     expected: bool,
 ):
     assert is_unchanged_or_near_identical(original, candidate) is expected
+
+
+def test_detects_repetition_of_any_previous_candidate():
+    assert is_unchanged_or_near_identical(
+        "Original claim about the policy.",
+        "The policy protects confidential information.",
+        previous_candidates=[
+            "The policy protects confidential information!",
+            "An unrelated earlier candidate.",
+        ],
+    )
