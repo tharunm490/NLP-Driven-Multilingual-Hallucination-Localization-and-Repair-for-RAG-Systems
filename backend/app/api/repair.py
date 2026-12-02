@@ -68,7 +68,7 @@ async def run_repair(
 
     def run() -> RepairResult:
         with limiter.slot():
-            return service.run(result)
+            return service.run(result, max_attempts=payload.max_attempts)
 
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, run)

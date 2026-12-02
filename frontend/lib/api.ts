@@ -192,6 +192,17 @@ export function askQuestion(
   );
 }
 
+export function clearAskCache(
+  preserveResultId?: string,
+): Promise<{ cleared_entries: number }> {
+  const query = preserveResultId
+    ? `?preserve_result_id=${encodeURIComponent(preserveResultId)}`
+    : "";
+  return request<{ cleared_entries: number }>(`/api/rag/cache${query}`, {
+    method: "DELETE",
+  });
+}
+
 export function getRagResult(
   resultId: string,
   options: { signal?: AbortSignal } = {},

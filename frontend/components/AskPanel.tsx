@@ -7,6 +7,7 @@ import {
   ApiError,
   RequestCancelledError,
   askQuestion,
+  clearAskCache,
   verifyRagResult,
 } from "@/lib/api";
 import {
@@ -37,6 +38,9 @@ export default function AskPanel() {
   const [documentId, setDocumentId] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [cacheMessage, setCacheMessage] = useState<string | null>(null);
+  const [cacheError, setCacheError] = useState<string | null>(null);
+  const [clearingCache, setClearingCache] = useState(false);
   const [cancelled, setCancelled] = useState(false);
   const [verifyingResultId, setVerifyingResultId] = useState<string | null>(
     null,
@@ -86,6 +90,29 @@ export default function AskPanel() {
     setVerificationCancelled(true);
   }
 
+  async function handleClearCache() {
+    setClearingCache(true);
+    setCacheMessage(null);
+    setCacheError(null);
+    try {
+      const currentResultId = latestRagResult?.result_id ?? undefined;
+      const result = await clearAskCache(currentResultId);
+      setCacheMessage(
+        `Cleared ${result.cleared_entries} reusable Ask result(s).${
+          currentResultId ? " The current answer remains available." : ""
+        }`,
+      );
+    } catch (caught) {
+      setCacheError(
+        caught instanceof ApiError
+          ? caught.message
+          : "Could not clear the Ask response cache.",
+      );
+    } finally {
+      setClearingCache(false);
+    }
+  }
+
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!question.trim() || loading) {
@@ -102,6 +129,8 @@ export default function AskPanel() {
     clearLatestRagResult();
     setLoading(true);
     setError(null);
+    setCacheMessage(null);
+    setCacheError(null);
     setCancelled(false);
     try {
       const result = await askQuestion(
@@ -245,8 +274,25 @@ export default function AskPanel() {
                 Cancel
               </button>
             )}
+            <button
+              type="button"
+              className="button"
+              onClick={handleClearCache}
+              disabled={loading || clearingCache || latestRagResultLoading}
+            >
+              {clearingCache ? "Clearing..." : "Clear Cache"}
+            </button>
           </div>
         </form>
+
+        {cacheMessage && (
+          <p className="section-description" role="status">
+            {cacheMessage}
+          </p>
+        )}
+        {cacheError && (
+          <ProcessingStatus status="error" message={cacheError} />
+        )}
 
         {latestRagResultLoading && (
           <ProcessingStatus
@@ -294,6 +340,11 @@ export default function AskPanel() {
                 {response.sources.length} retrieved chunk(s) · {formatNumber(response.timings.total_ms)} ms
                 total
               </p>
+              {response.cache_hit && (
+                <p className="section-description" role="status">
+                  Served from cache; retrieval and generation were skipped.
+                </p>
+              )}
             </div>
             <StatusBadge tone={answerStatusTone(answerStatus)}>
               {answerStatusLabel(answerStatus)}

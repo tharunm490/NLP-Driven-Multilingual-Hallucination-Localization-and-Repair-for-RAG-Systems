@@ -1,6 +1,8 @@
 import type {
   HallucinationCheckResponse,
+  RepairAttempt,
   RepairClaimResult,
+  RepairOverview,
   RepairResult,
   RepairSourceResponse,
 } from "../lib/types";
@@ -9,6 +11,23 @@ import { latestRagResult } from "./ragResultFixture";
 
 const originalAnswer = latestRagResult.answer;
 const finalAnswer = "Acme was founded in 2016.";
+const initialOverview: RepairOverview = {
+  claims_total: 1,
+  supported: 0,
+  potentially_hallucinated: 1,
+  supported_by_both: 0,
+  supported_by_nli_only: 0,
+  supported_by_guard_only: 0,
+  unsupported: 1,
+  conflicting_signals: 0,
+  successfully_repaired: 0,
+  unresolved: 0,
+  neutral: 1,
+  nli_disagreements: 0,
+  claims_unevaluable: 0,
+  invalid_fragments_skipped: 0,
+  evidence_total: 1,
+};
 
 const evidence = {
   evidence_id: "evidence-1",
@@ -21,6 +40,66 @@ const evidence = {
   retrieval_similarity: 0.88,
   support_probability: 0.12,
   raw_model_label: "UNSUPPORTED",
+};
+
+const retryAttemptOne: RepairAttempt = {
+  attempt_number: 1,
+  status: "RETRY_REQUIRED",
+  api_status: "SUCCEEDED",
+  api_retry_count: 0,
+  response_format: null,
+  finish_reason: null,
+  failure_stage: null,
+  decision: "REPAIRED",
+  repaired_claim: "Acme was founded in 2014.",
+  reason: "The first candidate needs more precise evidence.",
+  supporting_evidence: [],
+  verification: {
+    nli_status: "neutral",
+    nli_confidence: 0.62,
+    nli_explanation: "The evidence did not establish the date.",
+    guard_verdict: "supported",
+    guard_support_probability: 0.8,
+    guard_raw_label: "SUPPORTED",
+    both_supported: false,
+    overall_status: "supported_by_guard",
+  },
+  failure_reason: "NLI did not support the generated claim.",
+  error: null,
+  duration_ms: 180,
+};
+
+const retryAttemptTwo: RepairAttempt = {
+  attempt_number: 2,
+  status: "VERIFIED",
+  api_status: "SUCCEEDED",
+  api_retry_count: 1,
+  response_format: null,
+  finish_reason: null,
+  failure_stage: null,
+  decision: "REPAIRED",
+  repaired_claim: finalAnswer,
+  reason: "The evidence states the corrected founding year.",
+  supporting_evidence: [
+    {
+      source: "iso-27001.txt",
+      page: 2,
+      evidence_quote: "Acme was founded in 2016 in Paris.",
+    },
+  ],
+  verification: {
+    nli_status: "supported",
+    nli_confidence: 0.94,
+    nli_explanation: "The NLI verifier supported the repaired claim.",
+    guard_verdict: "supported",
+    guard_support_probability: 0.93,
+    guard_raw_label: "SUPPORTED",
+    both_supported: true,
+    overall_status: "supported_by_both",
+  },
+  failure_reason: null,
+  error: null,
+  duration_ms: 190,
 };
 
 export const repairCheck: HallucinationCheckResponse = {
@@ -79,33 +158,27 @@ const verifiedClaim: RepairClaimResult = {
   original_nli_status: "neutral",
   original_nli_confidence: 0.62,
   original_nli_disagrees: false,
+  original_overall_status: "unsupported",
+  final_overall_status: "supported_by_both",
   status: "VERIFIED",
   attempts: [
+    retryAttemptOne,
+    retryAttemptTwo,
+  ],
+  api_requests: [
     {
-      attempt_number: 1,
-      status: "VERIFIED",
-      decision: "REPAIRED",
-      repaired_claim: finalAnswer,
-      reason: "The evidence states the corrected founding year.",
-      supporting_evidence: [
-        {
-          source: "iso-27001.txt",
-          page: 2,
-          evidence_quote: "Acme was founded in 2016 in Paris.",
-        },
-      ],
-      verification: {
-        nli_status: "supported",
-        nli_confidence: 0.94,
-        nli_explanation: "The NLI verifier supported the repaired claim.",
-        guard_verdict: "supported",
-        guard_support_probability: 0.93,
-        guard_raw_label: "SUPPORTED",
-        both_supported: true,
-      },
-      failure_reason: null,
+      repair_attempt_number: 1,
+      status: "SUCCEEDED",
+      api_retry_count: 0,
+      retry_delays_seconds: [],
       error: null,
-      duration_ms: 220,
+    },
+    {
+      repair_attempt_number: 2,
+      status: "SUCCEEDED",
+      api_retry_count: 1,
+      retry_delays_seconds: [10],
+      error: null,
     },
   ],
   selected_evidence: [
@@ -137,8 +210,15 @@ export const repairResult: RepairResult = {
   hallucination_check: repairCheck,
   overview: {
     claims_total: 1,
-    supported: 0,
-    potentially_hallucinated: 1,
+    supported: 1,
+    potentially_hallucinated: 0,
+    supported_by_both: 1,
+    supported_by_nli_only: 0,
+    supported_by_guard_only: 0,
+    unsupported: 0,
+    conflicting_signals: 0,
+    successfully_repaired: 1,
+    unresolved: 0,
     neutral: 0,
     nli_disagreements: 0,
     claims_unevaluable: 0,
@@ -161,13 +241,20 @@ export const repairResult: RepairResult = {
     {
       iteration_number: 1,
       submitted_claim_ids: ["claim-1"],
+      verified_claim_ids: [],
+      remaining_claim_ids: ["claim-1"],
+      status: "COMPLETED",
+    },
+    {
+      iteration_number: 2,
+      submitted_claim_ids: ["claim-1"],
       verified_claim_ids: ["claim-1"],
       remaining_claim_ids: [],
       status: "COMPLETED",
     },
   ],
   status: "FULLY_VERIFIED",
-  max_attempts: 3,
+  max_attempts: 2,
   model_provider: "groq",
   model_name: "openai/gpt-oss-120b",
   created_at: "2026-10-31T10:00:00Z",
@@ -183,9 +270,9 @@ export const repairSource: RepairSourceResponse = {
   result_id: "result-1",
   original: latestRagResult,
   hallucination: repairCheck,
-  overview: repairResult.overview,
+  overview: initialOverview,
   repair: null,
-  max_attempts: 3,
+  max_attempts: 2,
 };
 
 export const repairSourceWithResult: RepairSourceResponse = {

@@ -22,6 +22,7 @@ from app.api.deps import (
     get_embedding_status,
     get_ingestion_service,
     get_rag_result_store,
+    get_rag_response_cache,
     get_rag_service,
     get_rag_verification_service,
     get_retrieval_service,
@@ -43,6 +44,7 @@ from app.services.query_language_detection import (
     QueryLanguageDetector,
 )
 from app.services.rag_result_store import RagResultStore
+from app.services.rag_response_cache import RagResponseCache
 from app.services.rag_service import RagService
 from app.services.rag_verification_service import RagVerificationService
 from app.services.retrieval_service import RetrievalService
@@ -306,6 +308,15 @@ def rag_result_store(settings: Settings) -> RagResultStore:
 
 
 @pytest.fixture
+def rag_response_cache(settings: Settings) -> RagResponseCache:
+    return RagResponseCache(
+        settings.resolved_registry_path,
+        max_entries=settings.rag_result_cache_size,
+        ttl_seconds=settings.rag_result_ttl_seconds,
+    )
+
+
+@pytest.fixture
 def rag_verification_service(settings: Settings) -> RagVerificationService:
     return RagVerificationService(
         settings=settings,
@@ -322,6 +333,7 @@ def api_client(
     rag_service: RagService,
     rag_verification_service: RagVerificationService,
     rag_result_store: RagResultStore,
+    rag_response_cache: RagResponseCache,
     registry: DocumentRegistry,
 ) -> TestClient:
     app = create_app()
@@ -335,6 +347,7 @@ def api_client(
         lambda: rag_verification_service
     )
     app.dependency_overrides[get_rag_result_store] = lambda: rag_result_store
+    app.dependency_overrides[get_rag_response_cache] = lambda: rag_response_cache
     app.dependency_overrides[get_vector_store_status] = lambda: ComponentStatus(
         status="ok", detail="fake vector store"
     )

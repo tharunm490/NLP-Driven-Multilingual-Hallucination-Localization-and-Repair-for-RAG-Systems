@@ -15,8 +15,10 @@ verify them against that evidence** — all through a Next.js UI.
 > claim/evidence matching, and multilingual NLI. Claim extraction never calls
 > an LLM or downloads a claim-extraction model.
 > Fine-tuning, the TF-IDF baseline comparison, and span localization are not
-> implemented yet. Hallucination Repair supports three evidence-grounded
-> attempts with independent claim re-verification.
+> implemented yet. Hallucination Repair keeps a claim unchanged only when both
+> NLI and Hallucination Guard support it. Other claims enter the repair queue;
+> corrections are accepted only when both models support them, with up to three
+> attempts and unresolved claims listed separately.
 >
 > The RAG pipeline and verification reduce unsupported answers but do **not**
 > guarantee correctness. NLI confidence is a model score, not calibrated factual
@@ -189,7 +191,9 @@ npm run dev
 ```
 
 Open <http://localhost:3000>. The page shows backend status, upload results,
-the document list, a retrieval tester, and an **Ask a question** panel.
+the document list, a retrieval tester, and an **Ask a question** panel. Ask answers
+are cached in the backend's SQLite registry database; the panel indicates cache hits
+and provides **Clear Cache** without removing the current result.
 
 `frontend/.env.example`:
 
@@ -620,6 +624,7 @@ described in [Verification models](#verification-models-phase-4a).
 | `DELETE` | `/api/documents/{document_id}` | Delete chunks + registry row |
 | `POST` | `/api/retrieval/search` | `{ query, top_k?, document_ids? }` → ranked chunks |
 | `POST` | `/api/rag/query` | `{ question, top_k?, document_ids? }` → answer + sources; verification pending |
+| `DELETE` | `/api/rag/cache` | Clear reusable Ask responses; stored result IDs remain available |
 | `GET` | `/api/rag/results/{result_id}` | Restore a completed Ask result |
 | `POST` | `/api/verification/results/{result_id}` | Verify the stored answer against its stored evidence |
 | `POST` | `/api/verification/check` | `{ answer, evidence[] }` → claim-level verification without retrieval |
@@ -630,6 +635,14 @@ Uploads return HTTP 200 with a per-file result (`completed`, `failed`, or
 SHA-256) is reused instead of re-ingested unless `ALLOW_DUPLICATE_DOCUMENTS=true`.
 
 ### `POST /api/rag/query`
+
+Completed responses are cached by normalized question, document scope and content
+fingerprints, effective retrieval settings, and model configuration. Cache hits return
+the stored answer, evidence, and metadata without repeating retrieval or generation;
+the response includes `cache_hit: true` when served from cache.
+Uploading, deleting, or changing documents changes the fingerprint. The Ask page's
+**Clear Cache** button removes reusable question-cache entries but keeps the current
+stored result available.
 
 Request:
 
@@ -872,8 +885,9 @@ configurable.
   exercised; broader language claims require evaluation rather than assumption.
 - The LLM answer is still grounded by prompt design as well as verification.
   Verification reduces but cannot eliminate unsupported answers; localization and
-  repair is available through the Hallucination Repair page and is limited to
-  three evidence-grounded iterations.
+  repair is available through the Hallucination Repair page. It reuses retrieved
+  evidence, does not alter the original Ask result, and excludes unresolved claims
+  from the repaired answer after at most three evidence-grounded attempts.
 
 ---
 

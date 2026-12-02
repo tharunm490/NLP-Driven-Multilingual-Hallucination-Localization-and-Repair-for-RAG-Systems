@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+from difflib import SequenceMatcher
 from typing import Sequence
+
+from pydantic import ValidationError
 
 from app.core.errors import RepairResponseError
 from app.schemas.repair import (
@@ -15,28 +19,38 @@ from app.schemas.repair import (
 )
 from app.services.generator import ChatMessage
 
+logger = logging.getLogger(__name__)
+
 REPAIR_SYSTEM_PROMPT = """\
 You repair factual claims from a document-grounded answer independently.
 
 Rules:
 - The supplied document passages are the ONLY factual authority.
+- Carefully compare every part of the original claim with the supplied
+  evidence. Identify which details are explicitly supported, unsupported,
+  ambiguous, overstated, or missing evidence.
 - Do not use external knowledge, assumptions, or pretrained knowledge.
 - Do not invent information or document references.
-- Do not try to justify the original claim when the evidence does not support it.
-- Preserve the original meaning where the evidence supports it.
-- Correct unsupported details.
-- Narrow the statement when only part of the original claim is supported.
+- Preserve the original meaning and wording wherever the evidence supports it.
+- If the original claim is fully supported, do not invent a correction or
+  paraphrase merely to make it look different.
+- If any part is unsupported, ambiguous, or overstated, correct that specific
+  part using the evidence; do not simply repeat or lightly rephrase the claim.
+- Narrow the statement when only part of the original claim is supported, and
+  keep the corrected claim concise and independently verifiable.
 - Do not add unrelated factual assertions.
 - Do not fabricate document names or page numbers.
 - Keep the corrected claim grammatically complete.
 - Preserve the original answer's language.
-- Process every submitted claim independently. Never merge claims or create
-  claims that were not submitted.
+- Process the single submitted claim independently. Never create additional
+  claims.
 - If the supplied evidence cannot establish the claim or support a reliable
   correction, return INSUFFICIENT_EVIDENCE.
 - If the claim cannot be usefully corrected and is unnecessary to the answer,
   return REMOVED.
 - Return exactly one JSON object and nothing else. Do not use markdown fences.
+- Include every field shown in the response schema. Use the exact field names
+  and value types shown. Do not add a wrapper object or a `claims` array.
 
 Allowed status values:
 - REPAIRED: the claim was rewritten into a statement supported by the evidence.
@@ -45,8 +59,7 @@ Allowed status values:
 - INSUFFICIENT_EVIDENCE: the evidence does not establish the claim or a reliable
   correction.
 
-Return a JSON object with a `claims` array. The array must contain exactly one
-entry for every submitted claim, each entry using this shape:
+Return one JSON object for the single submitted claim using this exact shape:
 {
   "status": "REPAIRED",
   "original_claim": "Exact original claim",
@@ -61,10 +74,13 @@ entry for every submitted claim, each entry using this shape:
   ]
 }
 
-For REMOVED or INSUFFICIENT_EVIDENCE, repaired_claim may be null and
-supporting_evidence may be empty. For REPAIRED and QUALIFIED, repaired_claim is
-required and at least one supporting_evidence entry must quote a supplied
-passage exactly.
+All five top-level fields are required. `status`, `original_claim`,
+`repaired_claim`, and `reason` are strings; `repaired_claim` may be null only
+for REMOVED or INSUFFICIENT_EVIDENCE. `supporting_evidence` is an array of
+objects with string `source`, integer-or-null `page`, and string
+`evidence_quote`. For REMOVED or INSUFFICIENT_EVIDENCE, the array may be empty.
+For REPAIRED or QUALIFIED, `repaired_claim` must be a non-empty string and at
+least one evidence quote must exactly match supplied evidence.
 """
 
 _JSON_BLOCK = re.compile(r"```(?:json)?\s*(.*?)```", re.IGNORECASE | re.DOTALL)
@@ -135,6 +151,21 @@ def build_repair_messages(
                 "",
             ]
         )
+        if (
+            previous_attempt.failure_reason
+            and "unchanged or near-identical" in previous_attempt.failure_reason
+        ):
+            lines.extend(
+                [
+                    "RECONSIDER THE UNSUPPORTED PORTION:",
+                    "The previous candidate repeated or barely changed the "
+                    "original claim and did not pass both verifiers. Identify "
+                    "the specific unsupported, ambiguous, or overstated part "
+                    "from the evidence and correct it, or report that the "
+                    "evidence is insufficient. Do not merely paraphrase.",
+                    "",
+                ]
+            )
 
     lines.append(
         "SUPPLIED EVIDENCE (the only factual authority; quote exact text):"
@@ -160,161 +191,91 @@ def build_repair_messages(
     ]
 
 
-def build_repair_batch_messages(
-    *,
-    question: str,
-    claims: Sequence[tuple[
-        str,
-        str | None,
-        Sequence[RepairEvidence],
-        str | None,
-        float | None,
-        str,
-        float,
-        RepairAttempt | None,
-    ]],
-) -> list[ChatMessage]:
-    """Build one request containing independent claim repair tasks."""
-    lines = ["QUESTION:", question, "", "SUBMITTED CLAIMS:"]
-    for index, (
-        claim,
-        context,
-        evidence,
-        nli_status,
-        nli_confidence,
-        guard_verdict,
-        guard_support,
-        previous,
-    ) in enumerate(claims, start=1):
-        lines.extend(
-            [
-                "",
-                f"CLAIM {index}:",
-                "ORIGINAL CLAIM:",
-                claim,
-            ]
-        )
-        if context:
-            lines.extend(["SECTION OR CONTEXT:", context])
-        lines.extend(
-            [
-                "ORIGINAL VERIFICATION:",
-                "- NLI: "
-                + (nli_status or "unavailable")
-                + (
-                    f" (confidence {nli_confidence:.3f})"
-                    if nli_confidence is not None
-                    else ""
-                ),
-                f"- Hallucination Guard: {guard_verdict.upper()} "
-                f"(support {guard_support:.3f})",
-            ]
-        )
-        if previous is not None:
-            verification = previous.verification
-            lines.extend(
-                [
-                    "PREVIOUS ATTEMPT:",
-                    f"- Attempt number: {previous.attempt_number}",
-                    f"- Previous repaired claim: "
-                    f"{previous.repaired_claim or '(none)'}",
-                    f"- Previous NLI: "
-                    f"{verification.nli_status if verification and verification.nli_status else 'unavailable'}",
-                    f"- Previous Hallucination Guard: "
-                    f"{verification.guard_verdict if verification and verification.guard_verdict else 'unavailable'}",
-                    f"- Failure reason: "
-                    f"{previous.failure_reason or 'verification failed'}",
-                ]
-            )
-        lines.extend(["SUPPLIED EVIDENCE FOR THIS CLAIM:"])
-        for evidence_item in evidence:
-            location = evidence_item.filename
-            if evidence_item.page_number is not None:
-                location += f", page {evidence_item.page_number}"
-            lines.extend(
-                [
-                    f"source={location} chunk_id={evidence_item.chunk_id}",
-                    evidence_item.text,
-                ]
-            )
-    lines.extend(["", "Return only the JSON object described in the system instructions."])
-    return [
-        ChatMessage(role="system", content=REPAIR_SYSTEM_PROMPT),
-        ChatMessage(role="user", content="\n".join(lines).strip()),
-    ]
-
-
 def parse_repair_response(text: str, original_claim: str) -> RepairLLMOutput:
     """Parse and validate the model's JSON; never accept a partial object."""
-    payload = _extract_json(text)
+    try:
+        payload = _extract_json(text)
+    except RepairResponseError:
+        logger.warning(
+            "Repair response JSON extraction failed; content_length=%d.",
+            len(text),
+        )
+        raise
     try:
         data = json.loads(payload)
     except ValueError as exc:
+        logger.warning(
+            "Repair response JSON decoding failed; extracted_length=%d.",
+            len(payload),
+        )
         raise RepairResponseError(
-            "The repair model returned malformed JSON."
+            "JSON parsing failed: the repair response is malformed.",
+            stage="json_parse",
         ) from exc
     if not isinstance(data, dict):
         raise RepairResponseError(
-            "The repair model did not return a JSON object."
+            "JSON parsing failed: the repair response must be one JSON object.",
+            stage="json_parse",
+        )
+    root_keys = sorted(str(key) for key in data)
+    logger.debug(
+        "Repair JSON parsed; root_type=object root_keys=%s.",
+        root_keys,
+    )
+    if "claims" in data and not {"status", "original_claim"}.intersection(data):
+        logger.warning(
+            "Repair response used an unsupported claims wrapper; root_keys=%s.",
+            root_keys,
+        )
+        raise RepairResponseError(
+            "Schema validation failed: expected one repair object with "
+            "top-level fields status, original_claim, repaired_claim, reason, "
+            "and supporting_evidence; received a `claims` wrapper.",
+            stage="schema_validation",
         )
     try:
-        output = RepairLLMOutput.model_validate(data)
-    except Exception as exc:  # noqa: BLE001 - normalised into a repair error
+        output = RepairLLMOutput.model_validate(data, strict=True)
+    except ValidationError as exc:
+        issues = [
+            f"{'.'.join(str(part) for part in error['loc']) or '<root>'}:"
+            f"{error['type']}"
+            for error in exc.errors(
+                include_url=False,
+                include_context=False,
+                include_input=False,
+            )
+        ]
+        logger.warning(
+            "Repair response schema validation failed; root_keys=%s issues=%s.",
+            root_keys,
+            issues,
+        )
         raise RepairResponseError(
-            "The repair model response did not match the required schema."
+            "Schema validation failed: " + "; ".join(issues),
+            stage="schema_validation",
         ) from exc
 
     if _normalise(output.original_claim) != _normalise(original_claim):
         raise RepairResponseError(
-            "The repair model changed the original claim instead of returning it."
+            "Schema validation failed: the response's original_claim does not "
+            "match the submitted claim.",
+            stage="schema_validation",
         )
     repaired = (output.repaired_claim or "").strip()
     if output.status in {"REPAIRED", "QUALIFIED"}:
         if not repaired:
             raise RepairResponseError(
-                "The repair model did not provide a corrected claim."
+                "Schema validation failed: repaired_claim must be a non-empty "
+                "string for a repair decision.",
+                stage="schema_validation",
             )
         if not output.supporting_evidence:
             raise RepairResponseError(
-                "The repair model did not cite any supplied evidence."
+                "Schema validation failed: supporting_evidence must not be "
+                "empty for a repair decision.",
+                stage="schema_validation",
             )
     return output
-
-
-def parse_repair_batch_response(
-    text: str, original_claims: Sequence[str]
-) -> dict[str, RepairLLMOutput]:
-    """Parse a batch response and map each validated entry to its claim."""
-    payload = _extract_json(text)
-    try:
-        data = json.loads(payload)
-    except ValueError as exc:
-        raise RepairResponseError(
-            "The repair model returned malformed JSON."
-        ) from exc
-    entries = data.get("claims") if isinstance(data, dict) else data
-    if not isinstance(entries, list):
-        if len(original_claims) == 1:
-            return {
-                _normalise(original_claims[0]): parse_repair_response(
-                    text, original_claims[0]
-                )
-            }
-        raise RepairResponseError(
-            "The repair model did not return a claims array for the batch."
-        )
-    if len(entries) != len(original_claims):
-        raise RepairResponseError(
-            "The repair model returned a different number of claims than submitted."
-        )
-    outputs: dict[str, RepairLLMOutput] = {}
-    for entry, original_claim in zip(entries, original_claims):
-        output = parse_repair_response(json.dumps(entry), original_claim)
-        key = _normalise(output.original_claim)
-        if key in outputs:
-            raise RepairResponseError("The repair model returned duplicate claims.")
-        outputs[key] = output
-    return outputs
 
 
 def validate_supporting_evidence(
@@ -323,6 +284,12 @@ def validate_supporting_evidence(
 ) -> list[RepairSupportingEvidence]:
     """Keep only references whose quote really occurs in the supplied evidence."""
     if not evidence:
+        if output.status in {"REPAIRED", "QUALIFIED"}:
+            raise RepairResponseError(
+                "Evidence validation failed: no supplied evidence is available "
+                "to validate the response quotation.",
+                stage="evidence_validation",
+            )
         return []
     normalised_passages = [
         (item, _normalise(item.text)) for item in evidence
@@ -347,23 +314,87 @@ def validate_supporting_evidence(
         )
     if output.status in {"REPAIRED", "QUALIFIED"} and not kept:
         raise RepairResponseError(
-            "The repair model's evidence quotes do not appear in the supplied evidence."
+            "Evidence validation failed: no response quotation matches the "
+            "supplied evidence.",
+            stage="evidence_validation",
         )
     return kept
 
 
+def is_unchanged_or_near_identical(
+    original_claim: str,
+    repaired_claim: str,
+    *,
+    similarity_threshold: float = 0.92,
+) -> bool:
+    """Detect exact or close lexical repetitions without forcing paraphrases."""
+    original = _comparison_text(original_claim)
+    repaired = _comparison_text(repaired_claim)
+    if not original or not repaired:
+        return False
+    return (
+        SequenceMatcher(None, original, repaired, autojunk=False).ratio()
+        >= similarity_threshold
+    )
+
+
+def _comparison_text(value: str) -> str:
+    return " ".join(re.sub(r"[^\w\s]", " ", value.casefold()).split())
+
+
 def _extract_json(text: str) -> str:
     cleaned = text.strip()
-    fenced = _JSON_BLOCK.search(cleaned)
-    if fenced:
-        cleaned = fenced.group(1).strip()
+    fenced_blocks = list(_JSON_BLOCK.finditer(cleaned))
+    if fenced_blocks:
+        if len(fenced_blocks) != 1:
+            raise RepairResponseError(
+                "JSON parsing failed: expected one fenced JSON object.",
+                stage="json_parse",
+            )
+        cleaned = fenced_blocks[0].group(1).strip()
+        if cleaned.startswith("{") and cleaned.endswith("}"):
+            return cleaned
+
     if cleaned.startswith("{") and cleaned.endswith("}"):
         return cleaned
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start == -1 or end == -1 or end <= start:
-        raise RepairResponseError("The repair model did not return JSON.")
-    return cleaned[start : end + 1]
+
+    objects = _top_level_json_objects(cleaned)
+    if len(objects) != 1:
+        raise RepairResponseError(
+            "JSON parsing failed: expected exactly one JSON object.",
+            stage="json_parse",
+        )
+    return objects[0]
+
+
+def _top_level_json_objects(text: str) -> list[str]:
+    objects: list[str] = []
+    start: int | None = None
+    depth = 0
+    in_string = False
+    escaped = False
+
+    for index, character in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            continue
+        if character == '"':
+            in_string = True
+        elif character == "{":
+            if depth == 0:
+                start = index
+            depth += 1
+        elif character == "}" and depth:
+            depth -= 1
+            if depth == 0 and start is not None:
+                objects.append(text[start : index + 1])
+                start = None
+    return objects
 
 
 def _normalise(value: str) -> str:

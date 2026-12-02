@@ -74,9 +74,8 @@ class Settings(BaseSettings):
     rag_distance_filter_enabled: bool = True
     rag_max_distance: float = Field(default=0.75, ge=0.0, le=2.0)
     rag_generation_without_evidence: bool = False
-    # Completed Ask responses are retained briefly in memory so the
-    # Hallucination Checks page can reuse the exact answer without rerunning
-    # retrieval or generation. Only the opaque result ID is stored client-side.
+    # Bounds the in-memory result store and persistent Ask response cache.
+    # The latter lets repeated questions reuse complete results across restarts.
     rag_result_cache_size: int = Field(default=32, ge=1, le=500)
     rag_result_ttl_seconds: float = Field(default=3600.0, gt=0.0, le=86400.0)
 
@@ -173,7 +172,7 @@ class Settings(BaseSettings):
     # Evidence-grounded iterative repair. This layer reuses the existing NLI
     # verifier and Hallucination Guard; it never changes their thresholds.
     repair_enabled: bool = True
-    repair_max_attempts: Literal[3] = 3
+    repair_max_attempts: Literal[2] = 2
     repair_max_evidence_per_claim: int = Field(default=3, ge=1, le=20)
     repair_deadline_seconds: float = Field(default=600.0, gt=0.0, le=3600.0)
     repair_result_cache_size: int = Field(default=32, ge=1, le=500)

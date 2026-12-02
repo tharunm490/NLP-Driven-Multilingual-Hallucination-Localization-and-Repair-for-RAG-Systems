@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Literal
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -54,6 +55,14 @@ class GenerationError(AppError):
     """The generative LLM could not produce an answer (timeout, outage, ...)."""
 
 
+class GenerationRateLimitError(GenerationError):
+    """The generative LLM rejected a request due to rate limiting."""
+
+    def __init__(self, message: str, retry_after: str | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
 class EvidenceAssessmentError(AppError):
     """The evidence-sufficiency judge could not return a usable decision."""
 
@@ -96,6 +105,17 @@ class RepairError(AppError):
 
 class RepairResponseError(RepairError):
     """The repair model returned a response that failed validation."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        stage: Literal[
+            "json_parse", "schema_validation", "evidence_validation"
+        ] = "schema_validation",
+    ) -> None:
+        super().__init__(message)
+        self.stage = stage
 
 
 class NerError(VerificationError):

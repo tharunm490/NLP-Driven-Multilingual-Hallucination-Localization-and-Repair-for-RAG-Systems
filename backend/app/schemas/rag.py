@@ -186,6 +186,7 @@ class RagQueryResponse(BaseModel):
     # Opaque identifier used by /api/rag/results/{result_id}; the full answer
     # stays server-side so document text is not persisted in browser storage.
     result_id: str | None = None
+    cache_hit: bool = False
     question: str
     normalized_question: str
     detected_language: str | None = None

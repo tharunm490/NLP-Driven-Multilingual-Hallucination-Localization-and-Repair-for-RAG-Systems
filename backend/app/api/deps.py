@@ -35,6 +35,7 @@ from app.services.language_detection import LanguageDetector
 from app.services.prompt_builder import PromptBuilder
 from app.services.query_language_detection import QueryLanguageDetector
 from app.services.rag_result_store import RagResultStore
+from app.services.rag_response_cache import RagResponseCache
 from app.services.rag_service import RagService
 from app.services.rag_verification_service import RagVerificationService
 from app.services.request_limiter import RequestLimiter
@@ -187,6 +188,16 @@ def get_hallucination_repair_service() -> HallucinationRepairService:
 def get_rag_result_store() -> RagResultStore:
     settings = get_settings()
     return RagResultStore(
+        max_entries=settings.rag_result_cache_size,
+        ttl_seconds=settings.rag_result_ttl_seconds,
+    )
+
+
+@lru_cache(maxsize=1)
+def get_rag_response_cache() -> RagResponseCache:
+    settings = get_settings()
+    return RagResponseCache(
+        settings.resolved_registry_path,
         max_entries=settings.rag_result_cache_size,
         ttl_seconds=settings.rag_result_ttl_seconds,
     )

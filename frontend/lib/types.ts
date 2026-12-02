@@ -405,6 +405,7 @@ export interface RagTimings {
 
 export interface RagQueryResponse {
   result_id?: string | null;
+  cache_hit?: boolean;
   question: string;
   normalized_question: string;
   detected_language: string | null;
@@ -516,6 +517,13 @@ export type FinalClaimVerdict =
   | "unresolved"
   | "insufficient_evidence";
 
+export type RepairOverallClaimStatus =
+  | "supported_by_both"
+  | "supported_by_nli"
+  | "supported_by_guard"
+  | "unsupported"
+  | "conflicting_signals";
+
 export interface RepairEvidence {
   evidence_id: string;
   document_id: string;
@@ -544,11 +552,21 @@ export interface RepairVerification {
   guard_support_probability: number | null;
   guard_raw_label: string | null;
   both_supported: boolean;
+  overall_status: RepairOverallClaimStatus;
 }
 
 export interface RepairAttempt {
   attempt_number: number;
   status: RepairClaimStatus;
+  api_status: "SUCCEEDED";
+  api_retry_count: number;
+  response_format: string | null;
+  finish_reason: string | null;
+  failure_stage:
+    | "json_parse"
+    | "schema_validation"
+    | "evidence_validation"
+    | null;
   decision: RepairDecision | null;
   repaired_claim: string | null;
   reason: string | null;
@@ -557,6 +575,14 @@ export interface RepairAttempt {
   failure_reason: string | null;
   error: string | null;
   duration_ms: number;
+}
+
+export interface RepairApiRequest {
+  repair_attempt_number: number;
+  status: "SUCCEEDED" | "RATE_LIMITED" | "FAILED";
+  api_retry_count: number;
+  retry_delays_seconds: number[];
+  error: string | null;
 }
 
 export interface RepairIteration {
@@ -581,8 +607,11 @@ export interface RepairClaimResult {
   original_nli_status: ClaimVerdict | null;
   original_nli_confidence: number | null;
   original_nli_disagrees: boolean;
+  original_overall_status: RepairOverallClaimStatus;
+  final_overall_status: RepairOverallClaimStatus;
   status: RepairClaimStatus;
   attempts: RepairAttempt[];
+  api_requests: RepairApiRequest[];
   selected_evidence: RepairEvidence[];
   final_claim: string | null;
   final_decision: RepairDecision | null;
@@ -607,6 +636,13 @@ export interface RepairOverview {
   claims_total: number;
   supported: number;
   potentially_hallucinated: number;
+  supported_by_both: number;
+  supported_by_nli_only: number;
+  supported_by_guard_only: number;
+  unsupported: number;
+  conflicting_signals: number;
+  successfully_repaired: number;
+  unresolved: number;
   neutral: number;
   nli_disagreements: number;
   claims_unevaluable: number;
@@ -634,7 +670,7 @@ export interface RepairResult {
   omissions: RepairOmission[];
   iterations: RepairIteration[];
   status: RepairOverallStatus;
-  max_attempts: 3;
+  max_attempts: 1 | 2;
   model_provider: string | null;
   model_name: string | null;
   created_at: string;
@@ -648,10 +684,10 @@ export interface RepairSourceResponse {
   hallucination: HallucinationCheckResponse;
   overview: RepairOverview;
   repair: RepairResult | null;
-  max_attempts: number;
+  max_attempts: 2;
 }
 
 export interface RepairRunRequest {
   result_id: string;
-  max_attempts?: 3;
+  max_attempts?: 1 | 2;
 }

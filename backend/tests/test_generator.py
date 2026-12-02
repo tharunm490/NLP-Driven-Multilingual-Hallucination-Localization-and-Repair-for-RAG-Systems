@@ -8,7 +8,11 @@ import httpx
 import pytest
 
 from app.core.config import Settings
-from app.core.errors import GenerationConfigurationError, GenerationError
+from app.core.errors import (
+    GenerationConfigurationError,
+    GenerationError,
+    GenerationRateLimitError,
+)
 from app.services.generator import (
     ChatMessage,
     MockGenerator,
@@ -141,11 +145,17 @@ def test_auth_failure_maps_to_configuration_error():
 
 def test_rate_limit_maps_to_generation_error():
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(429, json={"error": {"message": "slow down"}})
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "17"},
+            json={"error": {"message": "slow down"}},
+        )
 
     with pytest.raises(GenerationError) as exc:
         make_generator(handler).generate(MESSAGES)
     assert "rate" in exc.value.message.lower()
+    assert isinstance(exc.value, GenerationRateLimitError)
+    assert exc.value.retry_after == "17"
 
 
 def test_server_error_maps_to_generation_error():

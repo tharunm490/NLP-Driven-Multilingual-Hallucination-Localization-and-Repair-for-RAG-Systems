@@ -66,13 +66,14 @@ flowchart LR
     REPAIR --> LLM
     REPAIR --> VER
     REPAIR --> GUARD
-    API --> MEM["Process-memory result caches"]
+    API --> MEM["Check/repair process-memory caches"]
+    RAG --> DB["SQLite persistent Ask response cache"]
 ```
 
 Services are cached with `lru_cache(maxsize=1)`, so the default deployment has one
-service instance per backend process. This is important: the vector store and document
-registry are persistent, but Ask/check/repair result caches are not durable database
-records.
+service instance per backend process. The reusable Ask response cache is stored in
+SQLite beside the document registry; the short-lived result store and Hallucination
+Check/Repair caches remain process-memory data.
 
 ## 3. Configuration and active defaults
 
@@ -93,7 +94,7 @@ confirmed defaults in `Settings`:
 | Retrieval | `RAG_MAX_DISTANCE` | `0.75` cosine distance |
 | RAG | `RAG_MAX_QUESTION_LENGTH` | `2000` |
 | RAG | `RAG_MIN_EVIDENCE_CHUNKS` | `1` |
-| Ask cache | `RAG_RESULT_CACHE_SIZE` / `RAG_RESULT_TTL_SECONDS` | `32` / `3600` |
+| Ask cache | `RAG_RESULT_CACHE_SIZE` / `RAG_RESULT_TTL_SECONDS` | `32` / `3600` entries/seconds |
 | NLI | `VERIFICATION_NLI_MODEL_NAME` | `MoritzLaurer/mDeBERTa-v3-base-mnli-xnli` |
 | NLI | `VERIFICATION_NLI_BACKEND` | `local` |
 | NLI | `VERIFICATION_NLI_MAX_TOKENS` | `256` |
@@ -375,11 +376,11 @@ engine. It never reruns retrieval or regenerates the entire answer.
 ```mermaid
 flowchart TD
     S["Original Ask result"] --> P["Prepare original verification + Guard"]
-    P --> Q1["Iteration 1: all initially unsupported claims"]
+    P --> Q1["Iteration 1: claims not supported by both models"]
     Q1 --> V1["Repair LLM JSON -> NLI + Guard"]
-    V1 --> Q2["Iteration 2: only still unsupported claims"]
+    V1 --> Q2["Iteration 2: corrections not supported by both models"]
     Q2 --> V2["Repair LLM JSON -> NLI + Guard"]
-    V2 --> Q3["Iteration 3: only remaining claims"]
+    V2 --> Q3["Iteration 3: remaining corrections not supported by both"]
     Q3 --> V3["Repair LLM JSON -> NLI + Guard"]
     V3 --> F["Assemble original answer with verified replacements"]
 ```
@@ -393,17 +394,22 @@ configuration were removed. The current repair selector keeps the complete selec
 evidence text; when NLI re-verification needs a smaller model input, the existing
 sentence-aligned NLI windowing is used. It does not retrieve another Chroma result set.
 
-Every proposed repair is accepted only when both the existing NLI and Hallucination
-Guard return their supported verdicts. A disagreement remains unresolved and follows
-the retry policy. Repair model output is strict JSON with `REPAIRED`, `QUALIFIED`,
-`REMOVED`, or `INSUFFICIENT_EVIDENCE` decisions.
+Repair preserves both model results independently. It reuses the Ask result's NLI
+details, or runs NLI against the same answer and retrieved evidence when those
+details are unavailable; this does not change the stored Ask result. A claim is
+kept unchanged only when both NLI and Hallucination Guard return `supported`.
+Every other claim is selected for repair, including NLI-only or Guard-only support.
+Each correction is checked independently by both models and accepted only when
+both return `supported`; otherwise the latest candidate is retried up to the
+three-attempt limit. Repair model output is strict JSON with `REPAIRED`,
+`QUALIFIED`, `REMOVED`, or `INSUFFICIENT_EVIDENCE` decisions.
 
 Final composition is offset-based against the original answer:
 
-- originally supported claims remain in their original text and position;
-- successfully verified replacements replace only their corresponding original span;
-- unresolved claims remain visible with an unresolved/potentially-hallucinated label;
-- insufficient-evidence claims remain visible with an uncertainty label;
+- claims initially supported by both models remain in their original text and position;
+- replacements supported by both models replace only their original span;
+- unresolved, removed, and insufficient-evidence claims are excluded from the
+  repaired answer and listed separately with their repair history;
 - headings, order, citations, and non-claim text are preserved wherever offsets allow.
 
 `RepairResult` contains original answer, original verification, Guard response, every
@@ -418,16 +424,18 @@ The persistence boundary is deliberately split:
 |---|---|---|
 | Document metadata | SQLite `DocumentRegistry` | `document_id` |
 | Chunks/vectors/source metadata | Persistent ChromaDB | `chunk_id` / `document_id` |
-| Ask answer and evidence | process-memory `RagResultStore`, TTL/size bounded | `result_id` |
+| Reusable Ask answer and evidence | SQLite `rag_response_cache`, TTL/size bounded | normalized question + document scope |
+| Ask result restoration | SQLite response archive plus process-memory `RagResultStore` | `result_id` |
 | Hallucination Check | process-memory `HallucinationCheckService` cache | Ask `result_id` |
 | Repair preparation/result | process-memory repair caches, TTL/size bounded | Ask `result_id` |
 | Latest browser selection | browser `sessionStorage` stores only ID | `rag.latestResultId` |
 
 The browser does not store document content. `WorkspaceProvider` restores the latest
 ID from `sessionStorage`, calls `GET /api/rag/results/{result_id}`, and exposes the
-full result to mounted pages. A genuinely new Ask clears the previous latest ID before
-starting, receives a new result ID, and therefore cannot mix old verification with a
-new answer.
+full result to mounted pages. The endpoint restores from the persistent Ask result
+archive after a backend restart. A genuinely new Ask clears the previous latest ID
+before starting, receives a new result ID on a cache miss, and therefore cannot mix
+old verification with a new answer.
 
 Hallucination Checks restores through `GET /api/hallucination/results/{result_id}`,
 which reads the cache without rerunning Guard or NLI. Repair restores through
@@ -435,9 +443,13 @@ which reads the cache without rerunning Guard or NLI. Repair restores through
 The original verification and repair verification are separate objects; repair does
 not overwrite the original Ask result.
 
-Because result caches are process-memory only, a backend restart, eviction, or TTL
-expiry makes these results unavailable. Cross-process/shared durable result storage
-is **Not implemented**.
+The Ask response cache is durable across backend restarts, bounded by the existing
+`RAG_RESULT_CACHE_SIZE` and `RAG_RESULT_TTL_SECONDS`, and invalidated by document
+scope/content fingerprints and relevant query settings. `DELETE /api/rag/cache`
+clears reusable question-cache entries and result archives, preserving the current
+result ID supplied by the Ask page.
+Hallucination Check and Repair caches remain process-memory only and are unavailable
+after a backend restart.
 
 ## 20. HTTP API and operational flow
 
@@ -450,6 +462,7 @@ is **Not implemented**.
 | `DELETE` | `/api/documents/{document_id}` | Delete document and chunks |
 | `POST` | `/api/retrieval/search` | Retrieval-only search |
 | `POST` | `/api/rag/query` | Generate and cache an Ask result |
+| `DELETE` | `/api/rag/cache` | Clear reusable Ask response cache entries |
 | `GET` | `/api/rag/results/{result_id}` | Restore Ask result without generation |
 | `POST` | `/api/verification/check` | Verify an arbitrary answer/evidence payload |
 | `POST` | `/api/verification/results/{result_id}` | Verify a stored Ask result |
@@ -469,9 +482,9 @@ so page unmounts do not clear the latest Ask selection.
 
 ### Confirmed limitations
 
-- Ask, Hallucination Check, and Repair result records are short-lived process-memory
-  caches, not durable database rows.
-- Cache eviction and backend restart invalidate result IDs.
+- Hallucination Check and Repair result records are short-lived process-memory
+  caches; the Ask response and result archive are persisted in SQLite.
+- Ask cache eviction/TTL bounds reuse; document-scope changes create a new cache key.
 - OCR for image-only PDFs is not implemented.
 - The LLM provider/model is deployment configuration and cannot be established from
   repository defaults alone.
@@ -528,7 +541,7 @@ environment overrides remain deployment-specific.
 |---|---|---|---|
 | BAAI BGE-M3 | `EMBEDDING_MODEL_NAME=BAAI/bge-m3` | Passage and query embeddings | Provides multilingual vector representations so document chunks and user questions can be compared in the same vector space for retrieval and semantic claim-to-evidence matching. |
 | MoritzLaurer mDeBERTa-v3-base MNLI/XNLI | `VERIFICATION_NLI_MODEL_NAME=MoritzLaurer/mDeBERTa-v3-base-mnli-xnli` | Natural-language inference | Classifies each claim/evidence pair as entailment, contradiction, or neutral to independently verify claims and repaired claims. |
-| Horizon Labs Hallucination Guard Base | `HALLUCINATION_MODEL_NAME=Horizon-Labs/hallucination-guard-base` | Claim-level groundedness detection | Supplies an independent support signal for each claim. Repair accepts a replacement only when this signal and NLI both support it. |
+| Horizon Labs Hallucination Guard Base | `HALLUCINATION_MODEL_NAME=Horizon-Labs/hallucination-guard-base` | Claim-level groundedness detection | Supplies an independent support signal for each claim. Repair keeps an original claim or accepts a replacement only when both this signal and NLI support it. |
 | Davlan XLM-RoBERTa WikiANN NER | `VERIFICATION_NER_MODEL_NAME=Davlan/xlm-roberta-base-wikiann-ner` | Named-entity recognition | Identifies people, organizations, locations, and other named entities in claims so entity-sensitive claims can be enriched and localized during verification. |
 | Lingua | Primary query-language backend when installed | Query language detection | Detects the likely language and confidence of multilingual questions without translating or rewriting them. |
 | langdetect | Fallback language backend | Query/document language detection fallback | Provides a fallback when the primary Lingua backend is unavailable. |

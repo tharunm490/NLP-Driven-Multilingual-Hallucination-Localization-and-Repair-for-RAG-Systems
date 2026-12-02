@@ -6,7 +6,11 @@ from typing import Sequence
 
 from fastapi.testclient import TestClient
 
-from app.api.deps import get_rag_service, get_rag_verification_service
+from app.api.deps import (
+    get_rag_response_cache,
+    get_rag_service,
+    get_rag_verification_service,
+)
 from app.core.config import Settings
 from app.core.errors import GenerationError
 from tests.rag_support import FixedEvidenceAssessor
@@ -20,6 +24,8 @@ from app.services.generator import (
 from app.services.prompt_builder import PromptBuilder
 from app.services.query_language_detection import QueryLanguageDetector
 from app.services.rag_service import RagService
+from app.services.rag_response_cache import RagResponseCache
+from app.services.rag_result_store import RagResultStore
 from app.services.rag_verification_service import RagVerificationService
 from app.services.retrieval_service import RetrievalService
 from tests.verification_support import StubVerificationEngine
@@ -83,6 +89,165 @@ def test_rag_query_happy_path(api_client: TestClient):
     assert shared.json()["answer"] == body["answer"]
     assert shared.json()["sources"] == body["sources"]
     assert shared.json()["question"] == QUESTION
+
+
+def test_rag_query_uses_persistent_cache_for_same_question_and_scope(
+    api_client: TestClient,
+    mock_generator: MockGenerator,
+    retrieval_service: RetrievalService,
+    settings: Settings,
+    monkeypatch,
+):
+    upload(api_client, DOCUMENT_TEXT)
+    search_calls = 0
+    original_search = retrieval_service.search
+
+    def tracked_search(*args, **kwargs):
+        nonlocal search_calls
+        search_calls += 1
+        return original_search(*args, **kwargs)
+
+    monkeypatch.setattr(retrieval_service, "search", tracked_search)
+    first = api_client.post("/api/rag/query", json={"question": QUESTION})
+    assert first.status_code == 200
+    first_body = first.json()
+    initial_generation_calls = len(mock_generator.calls)
+
+    restarted_cache = RagResponseCache(
+        settings.resolved_registry_path,
+        max_entries=settings.rag_result_cache_size,
+        ttl_seconds=settings.rag_result_ttl_seconds,
+    )
+    api_client.app.dependency_overrides[get_rag_response_cache] = (
+        lambda: restarted_cache
+    )
+    second = api_client.post(
+        "/api/rag/query",
+        json={"question": f"  {QUESTION.upper()}  "},
+    )
+
+    assert second.status_code == 200
+    second_body = second.json()
+    assert second_body["cache_hit"] is True
+    assert second_body["answer"] == first_body["answer"]
+    assert second_body["sources"] == first_body["sources"]
+    assert second_body["generation"] == first_body["generation"]
+    assert second_body["retrieval"] == first_body["retrieval"]
+    assert second_body["assessment"] == first_body["assessment"]
+    assert second_body["result_id"] == first_body["result_id"]
+    assert search_calls == 1
+    assert len(mock_generator.calls) == initial_generation_calls
+
+    different_question = api_client.post(
+        "/api/rag/query",
+        json={"question": "What country is Acme Corporation in?"},
+    )
+    assert different_question.status_code == 200
+    assert different_question.json()["cache_hit"] is False
+    assert search_calls == 2
+    assert len(mock_generator.calls) > initial_generation_calls
+
+
+def test_rag_response_cache_separates_document_scopes_and_invalidates_changes(
+    api_client: TestClient,
+):
+    first_document = upload(api_client, DOCUMENT_TEXT, "acme.txt")
+    second_document = upload(
+        api_client,
+        "Beta Corporation was founded in 2020 in Lyon, France.",
+        "beta.txt",
+    )
+    first = api_client.post(
+        "/api/rag/query",
+        json={"question": QUESTION, "document_ids": [first_document["document_id"]]},
+    )
+    same_scope = api_client.post(
+        "/api/rag/query",
+        json={"question": QUESTION, "document_ids": [first_document["document_id"]]},
+    )
+    other_scope = api_client.post(
+        "/api/rag/query",
+        json={"question": QUESTION, "document_ids": [second_document["document_id"]]},
+    )
+
+    assert first.status_code == same_scope.status_code == other_scope.status_code == 200
+    assert first.json()["cache_hit"] is False
+    assert same_scope.json()["cache_hit"] is True
+    assert other_scope.json()["cache_hit"] is False
+
+    initial_all_scope = api_client.post(
+        "/api/rag/query",
+        json={"question": QUESTION},
+    )
+    upload(api_client, "A new document changes the available document scope.", "new.txt")
+    changed_all_scope = api_client.post("/api/rag/query", json={"question": QUESTION})
+
+    assert initial_all_scope.status_code == 200
+    assert changed_all_scope.status_code == 200
+    assert initial_all_scope.json()["cache_hit"] is False
+    assert changed_all_scope.json()["cache_hit"] is False
+
+
+def test_clear_rag_response_cache_keeps_existing_result_available(
+    api_client: TestClient,
+    rag_result_store: RagResultStore,
+    mock_generator: MockGenerator,
+):
+    upload(api_client, DOCUMENT_TEXT)
+    first = api_client.post("/api/rag/query", json={"question": QUESTION})
+    result_id = first.json()["result_id"]
+    initial_generation_calls = len(mock_generator.calls)
+
+    cleared = api_client.delete(
+        "/api/rag/cache",
+        params={"preserve_result_id": result_id},
+    )
+    rag_result_store.clear()
+    repeated = api_client.post("/api/rag/query", json={"question": QUESTION})
+    restored = api_client.get(f"/api/rag/results/{result_id}")
+
+    assert cleared.status_code == 200
+    assert cleared.json()["cleared_entries"] == 1
+    assert repeated.status_code == 200
+    assert repeated.json()["cache_hit"] is False
+    assert repeated.json()["result_id"] != result_id
+    assert len(mock_generator.calls) > initial_generation_calls
+    assert restored.status_code == 200
+
+
+def test_failed_rag_response_is_not_cached(
+    api_client: TestClient,
+    settings: Settings,
+    retrieval_service: RetrievalService,
+    query_language_detector: QueryLanguageDetector,
+    mock_generator: MockGenerator,
+):
+    upload(api_client, DOCUMENT_TEXT)
+    failing_service = RagService(
+        settings=settings,
+        retrieval_service=retrieval_service,
+        generator=FailingGenerator(),
+        language_detector=query_language_detector,
+        prompt_builder=PromptBuilder(),
+        evidence_assessor=FixedEvidenceAssessor(),
+    )
+    api_client.app.dependency_overrides[get_rag_service] = lambda: failing_service
+    failed = api_client.post("/api/rag/query", json={"question": QUESTION})
+
+    working_service = RagService(
+        settings=settings,
+        retrieval_service=retrieval_service,
+        generator=mock_generator,
+        language_detector=query_language_detector,
+        prompt_builder=PromptBuilder(),
+        evidence_assessor=FixedEvidenceAssessor(),
+    )
+    api_client.app.dependency_overrides[get_rag_service] = lambda: working_service
+    retried = api_client.post("/api/rag/query", json={"question": QUESTION})
+
+    assert failed.status_code == 502
+    assert retried.status_code == 200
+    assert retried.json()["cache_hit"] is False
 
 
 def test_rag_query_never_runs_claim_verification(

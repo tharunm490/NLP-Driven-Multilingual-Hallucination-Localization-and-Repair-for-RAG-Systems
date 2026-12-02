@@ -1,14 +1,10 @@
 "use client";
 
 import {
-  AlertTriangle,
-  CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Info,
   Quote,
   RefreshCw,
-  ShieldCheck,
   Sparkles,
   Wrench,
 } from "lucide-react";
@@ -36,10 +32,12 @@ import type {
   FinalAnswerClaim,
   HallucinationCheckResponse,
   RagQueryResponse,
+  RepairApiRequest,
   RepairAttempt,
   RepairClaimResult,
   RepairClaimStatus,
   RepairDecision,
+  RepairOverallClaimStatus,
   RepairOverallStatus,
   RepairOverview,
   RepairResult,
@@ -57,13 +55,13 @@ const REPAIR_STATUS_META: Record<
   RepairClaimStatus,
   { label: string; tone: Tone }
 > = {
-  ORIGINAL: { label: "Supported — No repair required", tone: "success" },
+  ORIGINAL: { label: "No repair required", tone: "success" },
   REPAIRING: { label: "Repairing", tone: "info" },
   REPAIRED_PENDING_VERIFICATION: {
     label: "Verifying candidate",
     tone: "info",
   },
-  VERIFIED: { label: "Verified", tone: "success" },
+  VERIFIED: { label: "Successfully Repaired", tone: "success" },
   RETRY_REQUIRED: { label: "Retry required", tone: "warning" },
   UNRESOLVED: { label: "Unresolved", tone: "error" },
   REMOVED: { label: "Removed", tone: "neutral" },
@@ -88,10 +86,27 @@ const OVERALL_META: Record<
   RepairOverallStatus,
   { label: string; tone: Tone }
 > = {
-  FULLY_VERIFIED: { label: "Fully verified", tone: "success" },
-  PARTIALLY_VERIFIED: { label: "Partially verified", tone: "warning" },
+  FULLY_VERIFIED: { label: "All Claims Supported", tone: "success" },
+  PARTIALLY_VERIFIED: { label: "Partially Supported", tone: "warning" },
   REPAIR_INCOMPLETE: { label: "Repair incomplete", tone: "error" },
   NO_REPAIR_NEEDED: { label: "No repair needed", tone: "info" },
+};
+
+const OVERALL_CLAIM_META: Record<
+  RepairOverallClaimStatus,
+  { label: string; tone: Tone }
+> = {
+  supported_by_both: { label: "Supported by Both", tone: "success" },
+  supported_by_nli: { label: "Supported by NLI Only", tone: "success" },
+  supported_by_guard: {
+    label: "Supported by Hallucination Guard Only",
+    tone: "success",
+  },
+  unsupported: { label: "Unsupported", tone: "error" },
+  conflicting_signals: {
+    label: "Conflicting Signals — Requires Review",
+    tone: "warning",
+  },
 };
 
 interface FinalSegment {
@@ -127,16 +142,39 @@ export function buildFinalSegments(
     if (claim.start > cursor) {
       segments.push({ text: answer.slice(cursor, claim.start) });
     }
-    segments.push({ text: answer.slice(claim.start, claim.end), claim });
+    if (claim.verdict === "verified") {
+      segments.push({ text: answer.slice(claim.start, claim.end), claim });
+    }
     cursor = claim.end;
   }
   if (cursor < answer.length) {
     segments.push({ text: answer.slice(cursor) });
   }
-  return segments;
+  const first = segments.findIndex(
+    (segment) => segment.claim || segment.text.trim().length > 0,
+  );
+  if (first === -1) {
+    return [];
+  }
+  let last = segments.length - 1;
+  while (last > first && !segments[last].claim && !segments[last].text.trim()) {
+    last -= 1;
+  }
+  const visible = segments.slice(first, last + 1);
+  if (!visible[0].claim) {
+    visible[0] = { ...visible[0], text: visible[0].text.trimStart() };
+  }
+  if (!visible[visible.length - 1].claim) {
+    const final = visible[visible.length - 1];
+    visible[visible.length - 1] = {
+      ...final,
+      text: final.text.trimEnd(),
+    };
+  }
+  return visible;
 }
 
-const FALLBACK_REPAIR_MAX_ATTEMPTS = 3;
+const FALLBACK_REPAIR_MAX_ATTEMPTS = 2;
 
 function probability(value: number | null | undefined): string {
   return value == null ? "—" : `${(value * 100).toFixed(1)}%`;
@@ -155,12 +193,59 @@ function buildStoredOverview(
   check: HallucinationCheckResponse,
 ): RepairOverview {
   const summary = result.verification?.details?.summary;
+  const statuses = check.claims.map((claim) => {
+    if (
+      claim.nli_status === "contradicted" &&
+      claim.verdict === "supported"
+    ) {
+      return "conflicting_signals";
+    }
+    if (claim.nli_status === "supported" && claim.verdict === "supported") {
+      return "supported_by_both";
+    }
+    if (claim.nli_status === "supported") {
+      return "supported_by_nli";
+    }
+    if (claim.verdict === "supported") {
+      return "supported_by_guard";
+    }
+    return "unsupported";
+  });
+  const supportedByBoth = statuses.filter(
+    (status) => status === "supported_by_both",
+  ).length;
+  const supportedByNliOnly = statuses.filter(
+    (status) => status === "supported_by_nli",
+  ).length;
+  const supportedByGuardOnly = statuses.filter(
+    (status) => status === "supported_by_guard",
+  ).length;
+  const unsupported = statuses.filter(
+    (status) => status === "unsupported",
+  ).length;
+  const conflictingSignals = statuses.filter(
+    (status) => status === "conflicting_signals",
+  ).length;
+  const supported =
+    supportedByBoth + supportedByNliOnly + supportedByGuardOnly;
   return {
     claims_total: check.summary.claims_total,
-    supported: check.summary.supported,
-    potentially_hallucinated: check.summary.potentially_hallucinated,
+    supported,
+    potentially_hallucinated: unsupported + conflictingSignals,
+    supported_by_both: supportedByBoth,
+    supported_by_nli_only: supportedByNliOnly,
+    supported_by_guard_only: supportedByGuardOnly,
+    unsupported,
+    conflicting_signals: conflictingSignals,
+    successfully_repaired: 0,
+    unresolved: 0,
     neutral: summary?.neutral ?? result.verification?.neutral ?? 0,
-    nli_disagreements: check.summary.nli_disagreements,
+    nli_disagreements: statuses.filter(
+      (status) =>
+        status === "supported_by_nli" ||
+        status === "supported_by_guard" ||
+        status === "conflicting_signals",
+    ).length,
     claims_unevaluable:
       summary?.claims_unevaluable ?? result.verification?.claims_unevaluable ?? 0,
     invalid_fragments_skipped: summary?.invalid_fragments_skipped ?? 0,
@@ -258,14 +343,23 @@ function RepairOverviewCard({
 }) {
   const excluded =
     overview.claims_unevaluable + overview.invalid_fragments_skipped;
+  const stats = [
+    ["Supported by Both", overview.supported_by_both],
+    ["Supported by NLI Only", overview.supported_by_nli_only],
+    ["Supported by Hallucination Guard Only", overview.supported_by_guard_only],
+    ["Unsupported", overview.unsupported],
+    ["Conflicting Signals", overview.conflicting_signals],
+    ["Successfully Repaired", overview.successfully_repaired],
+    ["Unresolved", overview.unresolved],
+  ] as const;
   return (
     <section className="card">
       <div className="card-header">
         <div>
           <h2>Repair overview</h2>
           <p className="section-description">
-            Hallucination Guard candidates are repaired; every candidate must
-            then pass both NLI and Hallucination Guard again.
+            A claim bypasses repair only when both models support it. Every
+            other claim is selected for repair; model results remain separate.
           </p>
         </div>
         <StatusBadge tone="info">
@@ -274,59 +368,23 @@ function RepairOverviewCard({
       </div>
 
       <div className="stat-grid">
-        <div className="stat-card">
-          <div className="stat-head">
-            <span className="stat-icon stat-icon-success">
-              <CheckCircle2 size={16} aria-hidden="true" />
-            </span>
-            <span className="stat-label">Supported</span>
+        {stats.map(([label, count]) => (
+          <div key={label} className="stat-card">
+            <span className="stat-label">{label}</span>
+            <p className="stat-value">{count}</p>
           </div>
-          <p className="stat-value">{overview.supported}</p>
-          <p className="stat-hint">Kept unchanged in the final answer</p>
-        </div>
-        <div className="stat-card">
-          <div className="stat-head">
-            <span className="stat-icon stat-icon-error">
-              <AlertTriangle size={16} aria-hidden="true" />
-            </span>
-            <span className="stat-label">Repair candidates</span>
-          </div>
-          <p className="stat-value">{overview.potentially_hallucinated}</p>
-          <p className="stat-hint">Not supported by the supplied evidence</p>
-        </div>
-        <div className="stat-card">
-          <div className="stat-head">
-            <span className="stat-icon stat-icon-warning">
-              <ShieldCheck size={16} aria-hidden="true" />
-            </span>
-            <span className="stat-label">NLI disagreements</span>
-          </div>
-          <p className="stat-value">{overview.nli_disagreements}</p>
-          <p className="stat-hint">Independent signals differ; no fusion</p>
-        </div>
-        <div className="stat-card">
-          <div className="stat-head">
-            <span className="stat-icon stat-icon-info">
-              <Info size={16} aria-hidden="true" />
-            </span>
-            <span className="stat-label">Excluded fragments</span>
-          </div>
-          <p className="stat-value">{excluded}</p>
-          <p className="stat-hint">
-            {overview.neutral} neutral · {overview.evidence_total} evidence
-            chunk(s)
-          </p>
-        </div>
+        ))}
       </div>
 
       <p className="note">
-        The binary guard verdict and the independent NLI result remain
-        separate. A correction is accepted only when both systems support it.
-        The original Ask result and its stored verification are never modified.
+        NLI confidence and Hallucination Guard support probability are shown
+        independently. The original Ask result and its stored verification are
+        never modified.
       </p>
       <p className="muted">
         Guard model: {check.model_name} · {check.summary.pairs_evaluated}{" "}
         comparison(s) across {check.summary.evidence_total} evidence chunk(s)
+        {" "}· {overview.neutral} NLI neutral · {excluded} excluded fragment(s)
       </p>
       {check.warnings.filter(
         (warning) =>
@@ -356,19 +414,45 @@ function RepairOverviewCard({
 function RepairResultView({ repair }: { repair: RepairResult }) {
   const meta = OVERALL_META[repair.status];
   const segments = buildFinalSegments(repair.final_answer, repair.final_claims);
+  const claimsById = new Map(
+    repair.claims.map((claim) => [claim.claim_id, claim]),
+  );
+  const successfullyRepaired = repair.claims.filter(
+    (claim) => claim.requires_repair && claim.status === "VERIFIED",
+  ).length;
+  const supportedByBothNotSent = repair.claims.filter(
+    (claim) =>
+      !claim.requires_repair &&
+      claim.original_overall_status === "supported_by_both",
+  ).length;
+  const claimsSentToGroq = repair.claims.filter(
+    (claim) => claim.attempts.length > 0,
+  ).length;
+  const groqRepairAttempts = repair.claims.reduce(
+    (total, claim) => total + claim.attempts.length,
+    0,
+  );
+  const unresolved = repair.claims.filter(
+    (claim) => claim.status === "UNRESOLVED",
+  ).length;
+  const excludedClaims = repair.claims.filter(
+    (claim) => claim.requires_repair && !claim.included_in_final,
+  );
 
   return (
     <section className="card">
       <div className="card-header">
         <div>
-          <h2>Repaired answer</h2>
+          <h2>Repaired Answer</h2>
           <p className="section-description">
-            Only claims that passed both independent verifiers are presented as
-            verified. Every original claim remains visible with its current
-            verification status.
+            Contains unchanged claims supported by both models and corrected
+            claims accepted only after both models support them.
           </p>
         </div>
         <StatusBadge tone={meta.tone}>{meta.label}</StatusBadge>
+        <StatusBadge tone="neutral">
+          Attempt limit: {repair.max_attempts}
+        </StatusBadge>
       </div>
 
       <div className="answer">
@@ -394,12 +478,16 @@ function RepairResultView({ repair }: { repair: RepairResult }) {
 
       <div className={styles.legend}>
         <span className={styles.legendItem}>
-          <StatusBadge tone="success">Verified</StatusBadge>
-          <span className="muted">passed NLI and Hallucination Guard</span>
+          <StatusBadge tone="success">Supported</StatusBadge>
+          <span className="muted">
+            both NLI and Hallucination Guard support it
+          </span>
         </span>
         <span className={styles.legendItem}>
           <StatusBadge tone="warning">Unresolved</StatusBadge>
-          <span className="muted">did not pass both verifiers</span>
+          <span className="muted">
+            did not meet the support rule within the attempt limit
+          </span>
         </span>
         <span className={styles.legendItem}>
           <StatusBadge tone="warning">Insufficient evidence</StatusBadge>
@@ -411,48 +499,47 @@ function RepairResultView({ repair }: { repair: RepairResult }) {
 
       <div className="stat-grid" style={{ marginTop: 16 }}>
         <div className="stat-card">
-          <span className="stat-label">Total original claims</span>
+          <span className="stat-label">Total claims inspected</span>
           <p className="stat-value">{repair.claims.length}</p>
         </div>
         <div className="stat-card">
-          <span className="stat-label">Originally supported</span>
-          <p className="stat-value">
-            {repair.claims.filter((claim) => !claim.requires_repair).length}
-          </p>
+          <span className="stat-label">Supported by both (not sent)</span>
+          <p className="stat-value">{supportedByBothNotSent}</p>
+        </div>
+        <div className="stat-card">
+          <span className="stat-label">Claims sent to Groq</span>
+          <p className="stat-value">{claimsSentToGroq}</p>
         </div>
         <div className="stat-card">
           <span className="stat-label">Successfully repaired</span>
+          <p className="stat-value">{successfullyRepaired}</p>
+        </div>
+        <div className="stat-card">
+          <span className="stat-label">Unresolved</span>
           <p className="stat-value">
-            {repair.claims.filter((claim) => claim.status === "VERIFIED").length}
+            {unresolved}
           </p>
         </div>
         <div className="stat-card">
-          <span className="stat-label">Repair attempts</span>
-          <p className="stat-value">
-            {repair.claims.reduce(
-              (total, claim) => total + claim.attempts.length,
-              0,
-            )}
-          </p>
+          <span className="stat-label">NLI disagreements</span>
+          <p className="stat-value">{repair.overview.nli_disagreements}</p>
+        </div>
+        <div className="stat-card">
+          <span className="stat-label">Actual Groq repair attempts</span>
+          <p className="stat-value">{groqRepairAttempts}</p>
         </div>
       </div>
-      <p className="note">
-        Initially unsupported:{" "}
-        {repair.claims.filter((claim) => claim.requires_repair).length} ·
-        Unresolved:{" "}
-        {
-          repair.claims.filter(
-            (claim) =>
-              claim.status === "UNRESOLVED" || claim.status === "REMOVED",
-          ).length
-        }{" "}
-        · Insufficient evidence:{" "}
-        {
-          repair.claims.filter(
-            (claim) => claim.status === "INSUFFICIENT_EVIDENCE",
-          ).length
-        }
-      </p>
+      {repair.claims.some(
+        (claim) =>
+          claim.status === "REMOVED" ||
+          claim.status === "INSUFFICIENT_EVIDENCE" ||
+          claim.status === "REPAIR_ERROR",
+      ) && (
+        <p className="note">
+          Some claims were removed, lacked evidence, or encountered a
+          processing failure; they are excluded from the repaired answer.
+        </p>
+      )}
 
       {(repair.iterations ?? []).length > 0 && (
         <div style={{ marginTop: 16 }}>
@@ -467,15 +554,65 @@ function RepairResultView({ repair }: { repair: RepairResult }) {
                   </span>
                 </div>
                 <p className="muted">
-                  Claims:{" "}
-                  {iteration.submitted_claim_ids.length > 0
-                    ? iteration.submitted_claim_ids.join(", ")
-                    : "—"}
+                  Verified: {iteration.verified_claim_ids.length} · Queued for
+                  next attempt: {iteration.remaining_claim_ids.length}
                 </p>
-                <p className="muted">
-                  Verified: {iteration.verified_claim_ids.length} · Still
-                  unsupported: {iteration.remaining_claim_ids.length}
-                </p>
+                <div className="stack">
+                  {iteration.submitted_claim_ids.map((claimId, index) => {
+                    const claim = claimsById.get(claimId);
+                    const attempt = claim?.attempts.find(
+                      (item) =>
+                        item.attempt_number === iteration.iteration_number,
+                    );
+                    const apiRequest = claim?.api_requests.find(
+                      (item) =>
+                        item.repair_attempt_number ===
+                        iteration.iteration_number,
+                    );
+                    return (
+                      <div
+                        key={`${iteration.iteration_number}-${claimId}`}
+                        className="source"
+                      >
+                        <div className="source-head">
+                          <strong>
+                            Iteration {iteration.iteration_number} – Request{" "}
+                            {index + 1} of {iteration.submitted_claim_ids.length}{" "}
+                            – Claim {claimId}
+                          </strong>
+                        </div>
+                        {attempt && claim ? (
+                          <ol className={styles.attemptList}>
+                            <AttemptItem
+                              key={`${iteration.iteration_number}-${claimId}`}
+                              attempt={attempt}
+                              apiRequest={apiRequest}
+                              claimId={claimId}
+                              provider={repair.model_provider}
+                              finalClaimStatus={claim.status}
+                              finalAttempt={
+                                attempt.attempt_number ===
+                                claim.attempts.length
+                              }
+                            />
+                          </ol>
+                        ) : apiRequest ? (
+                          <ol className={styles.attemptList}>
+                            <ApiRequestItem
+                              request={apiRequest}
+                              provider={repair.model_provider}
+                            />
+                          </ol>
+                        ) : (
+                          <p className={styles.emptyBlock}>
+                            No attempt-level response was stored for this
+                            iteration.
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             ))}
           </div>
@@ -484,7 +621,7 @@ function RepairResultView({ repair }: { repair: RepairResult }) {
 
       {repair.status === "NO_REPAIR_NEEDED" && (
         <p className="note">
-          Hallucination Guard found no unsupported claims, so the final answer
+          Both models supported every extracted claim, so the final answer
           keeps the original text.
         </p>
       )}
@@ -498,7 +635,7 @@ function RepairResultView({ repair }: { repair: RepairResult }) {
 
       {repair.omissions.length > 0 && (
         <div style={{ marginTop: 14 }}>
-          <h3>Claim status notes</h3>
+          <h3>Unresolved and excluded claims</h3>
           <ul className={styles.omissionList}>
             {repair.omissions.map((omission) => (
               <li key={omission.claim_id} className={styles.omission}>
@@ -509,6 +646,50 @@ function RepairResultView({ repair }: { repair: RepairResult }) {
           </ul>
         </div>
       )}
+
+      {excludedClaims.length > 0 && (
+        <section className="card" style={{ marginTop: 16 }}>
+          <div className="card-header">
+            <div>
+              <h2>Unresolved Claims</h2>
+              <p className="section-description">
+                These claims are not included in the repaired answer. Inspect
+                their attempts and evidence in the repair history below.
+              </p>
+            </div>
+            <StatusBadge tone="warning">
+              {excludedClaims.length} excluded
+            </StatusBadge>
+          </div>
+          <ul className={styles.omissionList}>
+            {excludedClaims.map((claim) => {
+              const status = REPAIR_STATUS_META[claim.status];
+              const overall = OVERALL_CLAIM_META[
+                claim.final_overall_status
+              ];
+              return (
+                <li key={claim.claim_id} className={styles.omission}>
+                  <strong>{claim.original_claim}</strong>
+                  <span>
+                    <StatusBadge tone={overall.tone}>
+                      {overall.label}
+                    </StatusBadge>{" "}
+                    <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+
+      <section className="card" style={{ marginTop: 16 }}>
+        <h2>Original Answer</h2>
+        <details className="source-text">
+          <summary>Show the unmodified Ask answer</summary>
+          <p className="answer-text">{repair.original_answer}</p>
+        </details>
+      </section>
 
       {repair.warnings.length > 0 && (
         <div className="stack" style={{ marginTop: 12 }}>
@@ -537,14 +718,34 @@ function RepairResultView({ repair }: { repair: RepairResult }) {
 
 function AttemptItem({
   attempt,
+  apiRequest,
   claimId,
+  provider,
+  finalClaimStatus,
+  finalAttempt,
 }: {
   attempt: RepairAttempt;
+  apiRequest: RepairApiRequest | undefined;
   claimId: string;
+  provider: string | null;
+  finalClaimStatus: RepairClaimStatus;
+  finalAttempt: boolean;
 }) {
   const status = REPAIR_STATUS_META[attempt.status];
-  const decision = attempt.decision ? DECISION_META[attempt.decision] : null;
+  const decision =
+    attempt.decision &&
+    !["REPAIRED", "QUALIFIED"].includes(attempt.decision)
+      ? DECISION_META[attempt.decision]
+      : null;
   const verification = attempt.verification;
+  const nliDisagrees = Boolean(
+    verification?.nli_status != null &&
+      verification.guard_verdict != null &&
+      ((verification.nli_status === "supported" &&
+        verification.guard_verdict !== "supported") ||
+        (verification.nli_status !== "supported" &&
+          verification.guard_verdict === "supported")),
+  );
 
   return (
     <li className={styles.attempt}>
@@ -561,16 +762,28 @@ function AttemptItem({
         </span>
       </div>
 
+      {apiRequest && (
+        <ApiRequestSummary request={apiRequest} provider={provider} />
+      )}
       {attempt.repaired_claim && (
-        <p>
-          <span className={styles.attemptLabel}>Candidate: </span>
-          {attempt.repaired_claim}
-        </p>
+        <div className={styles.generatedClaim}>
+          <strong>Generated claim</strong>
+          <blockquote>{attempt.repaired_claim}</blockquote>
+        </div>
       )}
       {attempt.reason && (
         <p className="muted">
           <span className={styles.attemptLabel}>Model reason: </span>
           {attempt.reason}
+        </p>
+      )}
+      {(attempt.response_format || attempt.finish_reason) && (
+        <p className="muted">
+          <span className={styles.attemptLabel}>Response: </span>
+          {attempt.response_format ?? "format unavailable"}
+          {attempt.finish_reason
+            ? ` · finish reason: ${attempt.finish_reason}`
+            : ""}
         </p>
       )}
       {attempt.failure_reason && (
@@ -581,15 +794,19 @@ function AttemptItem({
       )}
       {attempt.error && (
         <p className="muted">
-          <span className={styles.attemptLabel}>Error: </span>
+          <span className={styles.attemptLabel}>
+            {attempt.failure_stage
+              ? `${attempt.failure_stage.replaceAll("_", " ")}: `
+              : "Error: "}
+          </span>
           {attempt.error}
         </p>
       )}
 
       {verification && (
-        <dl className="details-grid details-grid-2">
+        <dl className={`details-grid details-grid-2 ${styles.attemptVerification}`}>
           <div>
-            <dt>NLI</dt>
+            <dt>NLI Verification</dt>
             <dd>
               {verification.nli_status ? (
                 <>
@@ -599,7 +816,7 @@ function AttemptItem({
                     {claimVerificationStatusLabel(verification.nli_status)}
                   </StatusBadge>
                   {verification.nli_confidence != null
-                    ? ` · ${probability(verification.nli_confidence)}`
+                    ? ` · Confidence ${probability(verification.nli_confidence)}`
                     : ""}
                 </>
               ) : (
@@ -608,7 +825,7 @@ function AttemptItem({
             </dd>
           </div>
           <div>
-            <dt>Hallucination Guard</dt>
+            <dt>Hallucination Guard Verification</dt>
             <dd>
               {verification.guard_verdict ? (
                 <>
@@ -618,7 +835,7 @@ function AttemptItem({
                     {hallucinationVerdictLabel(verification.guard_verdict)}
                   </StatusBadge>
                   {verification.guard_support_probability != null
-                    ? ` · ${probability(
+                    ? ` · Confidence ${probability(
                         verification.guard_support_probability,
                       )}`
                     : ""}
@@ -629,10 +846,42 @@ function AttemptItem({
             </dd>
           </div>
           <div>
-            <dt>Both supported</dt>
-            <dd>{verification.both_supported ? "Yes" : "No"}</dd>
+            <dt>Overall result</dt>
+            <dd>
+              <StatusBadge
+                tone={OVERALL_CLAIM_META[verification.overall_status].tone}
+              >
+                {OVERALL_CLAIM_META[verification.overall_status].label}
+              </StatusBadge>
+              {nliDisagrees && (
+                <span className={styles.subtle}>NLI Disagreement</span>
+              )}
+            </dd>
           </div>
         </dl>
+      )}
+      {!verification && !attempt.error && (
+        <p className="muted">No verification result was stored for this attempt.</p>
+      )}
+      {finalAttempt && (
+        <p className="muted">
+          <span className={styles.attemptLabel}>Final decision: </span>
+          {finalClaimStatus === "VERIFIED"
+            ? "Successfully Repaired"
+            : finalClaimStatus === "UNRESOLVED"
+              ? "Unresolved"
+              : REPAIR_STATUS_META[finalClaimStatus].label}
+        </p>
+      )}
+      {!finalAttempt && attempt.status === "RETRY_REQUIRED" && (
+        <p className="muted">
+          Overall decision: Not accepted; sent for the next repair attempt.
+        </p>
+      )}
+      {!finalAttempt && attempt.status === "REPAIR_ERROR" && (
+        <p className="muted">
+          Processing failed; the claim was sent for another repair attempt.
+        </p>
       )}
 
       {attempt.supporting_evidence.length > 0 && (
@@ -655,19 +904,94 @@ function AttemptItem({
   );
 }
 
+function ApiRequestSummary({
+  request,
+  provider,
+}: {
+  request: RepairApiRequest;
+  provider: string | null;
+}) {
+  const providerName =
+    provider?.toLowerCase() === "groq"
+      ? "Groq"
+      : provider ?? "LLM provider";
+  const statusLabel =
+    request.status === "SUCCEEDED"
+      ? "Succeeded"
+      : request.status === "RATE_LIMITED"
+        ? "Rate limited"
+        : "Failed";
+
+  return (
+    <div className={styles.apiRequest}>
+      <p>
+        <span className={styles.attemptLabel}>API request: </span>
+        {statusLabel} · {request.api_retry_count} API-level retry(s)
+      </p>
+      {request.retry_delays_seconds.map((delay, index) => (
+        <p key={`${request.repair_attempt_number}-retry-${index}`}>
+          Rate limited by {providerName}. Retrying in{" "}
+          {Number.isInteger(delay) ? delay : delay.toFixed(1)} seconds...
+        </p>
+      ))}
+      {request.error && (
+        <p>
+          <span className={styles.attemptLabel}>API error: </span>
+          {request.error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function ApiRequestItem({
+  request,
+  provider,
+}: {
+  request: RepairApiRequest;
+  provider: string | null;
+}) {
+  return (
+    <li className={styles.attempt}>
+      <div className={styles.attemptHead}>
+        <span className={styles.attemptTitle}>
+          Request for repair attempt {request.repair_attempt_number}
+        </span>
+        <StatusBadge
+          tone={
+            request.status === "SUCCEEDED"
+              ? "success"
+              : request.status === "RATE_LIMITED"
+                ? "warning"
+                : "error"
+          }
+        >
+          API {request.status === "SUCCEEDED" ? "Succeeded" : request.status}
+        </StatusBadge>
+      </div>
+      <ApiRequestSummary request={request} provider={provider} />
+    </li>
+  );
+}
+
 function ClaimRow({
   claim,
   expanded,
   onToggle,
+  provider,
 }: {
   claim: RepairClaimResult;
   expanded: boolean;
   onToggle: () => void;
+  provider: string | null;
 }) {
   const status = REPAIR_STATUS_META[claim.status];
-  const decision = claim.final_decision
+  const decision =
+    claim.final_decision &&
+    !["REPAIRED", "QUALIFIED"].includes(claim.final_decision)
     ? DECISION_META[claim.final_decision]
     : null;
+  const overall = OVERALL_CLAIM_META[claim.original_overall_status];
 
   return (
     <>
@@ -681,12 +1005,34 @@ function ClaimRow({
           </span>
         </td>
         <td>
+          {claim.original_nli_status ? (
+            <>
+              <StatusBadge
+                tone={claimVerificationStatusTone(claim.original_nli_status)}
+              >
+                {claimVerificationStatusLabel(claim.original_nli_status)}
+              </StatusBadge>
+              <div className={styles.subtle}>
+                {probability(claim.original_nli_confidence)}
+              </div>
+            </>
+          ) : (
+            <span className="muted">Unavailable</span>
+          )}
+        </td>
+        <td>
           <StatusBadge tone={hallucinationVerdictTone(claim.original_verdict)}>
             {hallucinationVerdictLabel(claim.original_verdict)}
           </StatusBadge>
           <div className={styles.subtle}>
             {probability(claim.original_support_probability)}
           </div>
+        </td>
+        <td>
+          <StatusBadge tone={overall.tone}>{overall.label}</StatusBadge>
+          {claim.original_nli_disagrees && (
+            <div className={styles.subtle}>NLI Disagreement</div>
+          )}
         </td>
         <td>
           <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
@@ -713,7 +1059,7 @@ function ClaimRow({
       </tr>
       {expanded && (
         <tr className="details-row">
-          <td colSpan={5}>
+          <td colSpan={7}>
             <p className="hallucination-expanded-claim">
               {claim.original_claim}
             </p>
@@ -746,8 +1092,34 @@ function ClaimRow({
                 </dd>
               </div>
               <div>
-                <dt>Verification model label</dt>
+                <dt>Hallucination Guard model label</dt>
                 <dd className="mono">{claim.original_raw_model_label}</dd>
+              </div>
+              <div>
+                <dt>Original overall</dt>
+                <dd>
+                  <StatusBadge tone={overall.tone}>{overall.label}</StatusBadge>
+                </dd>
+              </div>
+              <div>
+                <dt>Repair selection</dt>
+                <dd>
+                  {claim.requires_repair
+                    ? "Selected because at least one initial model did not return Supported."
+                    : "Kept unchanged because both initial models returned Supported."}
+                </dd>
+              </div>
+              <div>
+                <dt>Final overall</dt>
+                <dd>
+                  <StatusBadge
+                    tone={
+                      OVERALL_CLAIM_META[claim.final_overall_status].tone
+                    }
+                  >
+                    {OVERALL_CLAIM_META[claim.final_overall_status].label}
+                  </StatusBadge>
+                </dd>
               </div>
               <div>
                 <dt>Final decision</dt>
@@ -814,19 +1186,55 @@ function ClaimRow({
 
             <div style={{ marginTop: 14 }}>
               <h4>Attempt history</h4>
-              {claim.attempts.length === 0 ? (
+              {claim.attempts.length === 0 &&
+              claim.api_requests.length === 0 ? (
                 <p className={styles.emptyBlock}>
-                  No repair was attempted because this claim is supported.
+                  {claim.requires_repair
+                    ? claim.selected_evidence.length === 0
+                      ? "No Groq request was made because no claim-specific evidence was available."
+                      : "No repair request was recorded for this claim."
+                    : "No repair was attempted because both models supported this claim."}
                 </p>
               ) : (
                 <ol className={styles.attemptList}>
-                  {claim.attempts.map((attempt) => (
-                    <AttemptItem
-                      key={`${claim.claim_id}-${attempt.attempt_number}`}
-                      attempt={attempt}
-                      claimId={claim.claim_id}
-                    />
-                  ))}
+                  {claim.api_requests.map((request) => {
+                    const attempt = claim.attempts.find(
+                      (item) =>
+                        item.attempt_number ===
+                        request.repair_attempt_number,
+                    );
+                    return attempt ? (
+                      <AttemptItem
+                        key={`${claim.claim_id}-${attempt.attempt_number}`}
+                        attempt={attempt}
+                        apiRequest={request}
+                        claimId={claim.claim_id}
+                        provider={provider}
+                        finalClaimStatus={claim.status}
+                        finalAttempt={
+                          attempt.attempt_number === claim.attempts.length
+                        }
+                      />
+                    ) : (
+                      <ApiRequestItem
+                        key={`${claim.claim_id}-api-${request.repair_attempt_number}`}
+                        request={request}
+                        provider={provider}
+                      />
+                    );
+                  })}
+                  {claim.api_requests.length === 0 &&
+                    claim.attempts.map((attempt, index) => (
+                      <AttemptItem
+                        key={`${claim.claim_id}-${attempt.attempt_number}`}
+                        attempt={attempt}
+                        apiRequest={undefined}
+                        claimId={claim.claim_id}
+                        provider={provider}
+                        finalClaimStatus={claim.status}
+                        finalAttempt={index === claim.attempts.length - 1}
+                      />
+                    ))}
                 </ol>
               )}
             </div>
@@ -860,7 +1268,9 @@ function ClaimTrail({ repair }: { repair: RepairResult }) {
           <thead>
             <tr>
               <th>Original claim</th>
-              <th>Guard</th>
+              <th>NLI</th>
+              <th>Hallucination Guard</th>
+              <th>Overall</th>
               <th>Repair result</th>
               <th>Attempts</th>
               <th className="table-actions-head">Details</th>
@@ -871,6 +1281,7 @@ function ClaimTrail({ repair }: { repair: RepairResult }) {
               <ClaimRow
                 key={claim.claim_id}
                 claim={claim}
+                provider={repair.model_provider}
                 expanded={expandedClaimId === claim.claim_id}
                 onToggle={() =>
                   setExpandedClaimId(
@@ -902,6 +1313,7 @@ export default function HallucinationRepairPanel() {
   const [sourceLoading, setSourceLoading] = useState(false);
   const [sourceError, setSourceError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
+  const [maxAttempts, setMaxAttempts] = useState<1 | 2>(2);
   const [runError, setRunError] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
   const sourceAbortRef = useRef<AbortController | null>(null);
@@ -941,6 +1353,7 @@ export default function HallucinationRepairPanel() {
         }
         setSource(response);
         setRepair(response.repair);
+        setMaxAttempts(response.repair?.max_attempts ?? 2);
       })
       .catch((caught: unknown) => {
         if (sourceAbortRef.current !== controller) {
@@ -997,12 +1410,13 @@ export default function HallucinationRepairPanel() {
       const response = await runRepair(
         {
           result_id: resultId,
-          max_attempts: 3,
+          max_attempts: maxAttempts,
         },
         { signal: controller.signal },
       );
       if (runAbortRef.current === controller) {
         setRepair(response);
+        setMaxAttempts(response.max_attempts);
       }
     } catch (caught) {
       if (runAbortRef.current !== controller) {
@@ -1064,13 +1478,16 @@ export default function HallucinationRepairPanel() {
   }
 
   const alreadyRepaired = repair !== null;
+  const repairCandidateCount = source
+    ? source.overview.claims_total - source.overview.supported_by_both
+    : 0;
   const repairButtonLabel = running
     ? "Repairing claims..."
     : alreadyRepaired
       ? "Repair completed"
       : sourceLoading
         ? "Preparing..."
-        : "Repair unsupported claims";
+        : "Repair claims not supported by both";
 
   return (
     <div className="stack">
@@ -1090,12 +1507,12 @@ export default function HallucinationRepairPanel() {
           ) : source ? (
             <StatusBadge
               tone={
-                source.overview.potentially_hallucinated > 0
+                repairCandidateCount > 0
                   ? "error"
                   : "success"
               }
             >
-              {source.overview.potentially_hallucinated} repair candidate(s)
+              {repairCandidateCount} repair candidate(s)
             </StatusBadge>
           ) : (
             <StatusBadge tone="info">Preparing</StatusBadge>
@@ -1146,9 +1563,23 @@ export default function HallucinationRepairPanel() {
         )}
 
         <div className={styles.controls}>
-          <div className={styles.attemptField}>
-            <span className="muted">Maximum repair attempts: 3</span>
-          </div>
+          <label className={styles.attemptField}>
+            Maximum repair attempts
+            <select
+              aria-label="Maximum repair attempts"
+              value={maxAttempts}
+              onChange={(event) => {
+                const selected = Number(event.currentTarget.value);
+                if (selected === 1 || selected === 2) {
+                  setMaxAttempts(selected);
+                }
+              }}
+              disabled={running || alreadyRepaired}
+            >
+              <option value={1}>1 attempt</option>
+              <option value={2}>2 attempts</option>
+            </select>
+          </label>
           <div className={styles.controlsSpacer} />
           <button
             type="button"
@@ -1201,30 +1632,31 @@ export default function HallucinationRepairPanel() {
         {running && (
           <ProcessingStatus
             status="loading"
-            message="Repairing unsupported claims..."
-            detail="Each candidate is regenerated from the supplied evidence and independently re-verified. This can take several attempts."
+            message="Repairing claims not supported by both models..."
+            detail={`Each candidate is regenerated from the supplied evidence and independently re-verified, up to ${maxAttempts} attempt(s).`}
           />
         )}
         {runError && <ProcessingStatus status="error" message={runError} />}
         {alreadyRepaired && (
           <p className="note">
             A repair result is already stored for this Ask result. It is reused
-            when the page is refreshed; the attempt limit is locked.
+            when the page is refreshed; its {repair.max_attempts}-attempt limit
+            is locked.
           </p>
         )}
         {!alreadyRepaired &&
           source &&
-          source.overview.potentially_hallucinated === 0 && (
+          repairCandidateCount === 0 && (
             <p className="note">
-              Hallucination Guard found no unsupported claims. Running repair
-              confirms the answer without changing its text.
+              Both models support every claim. Running repair confirms the
+              answer without changing its text.
             </p>
           )}
       </section>
 
       {source && (
         <RepairOverviewCard
-          overview={source.overview}
+          overview={repair?.overview ?? source.overview}
           check={source.hallucination}
         />
       )}

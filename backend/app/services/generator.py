@@ -18,7 +18,11 @@ from typing import Any, Literal, Protocol, Sequence, runtime_checkable
 import httpx
 
 from app.core.config import Settings
-from app.core.errors import GenerationConfigurationError, GenerationError
+from app.core.errors import (
+    GenerationConfigurationError,
+    GenerationError,
+    GenerationRateLimitError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -166,9 +170,10 @@ class OpenAICompatibleGenerator:
                 f"'{self.provider}' (HTTP 404). Check LLM_MODEL and LLM_BASE_URL."
             )
         if status == 429:
-            raise GenerationError(
+            raise GenerationRateLimitError(
                 f"LLM provider '{self.provider}' rate-limited the request (HTTP 429). "
-                "Wait and retry."
+                "Wait and retry.",
+                retry_after=response.headers.get("Retry-After"),
             )
         if status >= 500:
             raise GenerationError(

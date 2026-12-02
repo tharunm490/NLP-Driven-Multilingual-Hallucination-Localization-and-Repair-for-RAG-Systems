@@ -5,7 +5,12 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import AskPanel from "../components/AskPanel";
 import { useWorkspace } from "../components/WorkspaceProvider";
-import { ApiError, askQuestion, verifyRagResult } from "../lib/api";
+import {
+  ApiError,
+  askQuestion,
+  clearAskCache,
+  verifyRagResult,
+} from "../lib/api";
 import type { RagQueryResponse } from "../lib/types";
 
 import { latestRagResult } from "./ragResultFixture";
@@ -15,6 +20,7 @@ vi.mock("../lib/api", async (importOriginal) => {
   return {
     ...actual,
     askQuestion: vi.fn(),
+    clearAskCache: vi.fn(),
     verifyRagResult: vi.fn(),
   };
 });
@@ -24,6 +30,7 @@ vi.mock("../components/WorkspaceProvider", () => ({
 }));
 
 const mockedAsk = vi.mocked(askQuestion);
+const mockedClearCache = vi.mocked(clearAskCache);
 const mockedVerify = vi.mocked(verifyRagResult);
 const mockedWorkspace = vi.mocked(useWorkspace);
 
@@ -104,7 +111,8 @@ describe("AskPanel shared result rendering", () => {
     const state = workspaceState(latestRagResult, setLatestRagResult);
     state.clearLatestRagResult = clearLatestRagResult;
     mockedWorkspace.mockReturnValue(state);
-    mockedAsk.mockResolvedValue(pendingResult);
+    const cachedResult = { ...pendingResult, cache_hit: true };
+    mockedAsk.mockResolvedValue(cachedResult);
 
     render(<AskPanel />);
     expect(screen.queryByLabelText(/top_k/i)).toBeNull();
@@ -114,7 +122,7 @@ describe("AskPanel shared result rendering", () => {
     fireEvent.click(screen.getByRole("button", { name: "Ask documents" }));
 
     await waitFor(() => {
-      expect(setLatestRagResult).toHaveBeenCalledWith(pendingResult);
+      expect(setLatestRagResult).toHaveBeenCalledWith(cachedResult);
     });
     expect(mockedAsk).toHaveBeenCalledWith(
       {
@@ -125,6 +133,28 @@ describe("AskPanel shared result rendering", () => {
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     expect(clearLatestRagResult).toHaveBeenCalledTimes(1);
+  });
+
+  test("shows the cache indicator and can clear reusable Ask responses", async () => {
+    mockedWorkspace.mockReturnValue(
+      workspaceState({ ...pendingResult, cache_hit: true }),
+    );
+    mockedClearCache.mockResolvedValue({ cleared_entries: 2 });
+
+    render(<AskPanel />);
+    expect(
+      screen.getByText(
+        "Served from cache; retrieval and generation were skipped.",
+      ),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear Cache" }));
+    expect(
+      await screen.findByText(
+        "Cleared 2 reusable Ask result(s). The current answer remains available.",
+      ),
+    ).toBeTruthy();
+    expect(mockedClearCache).toHaveBeenCalledWith("result-2");
   });
 
   test("does not run NLI until Verify Answer Claims is pressed", async () => {
